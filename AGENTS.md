@@ -1,0 +1,8 @@
+# 给接手 Software Factory 的 Codex
+
+- 读 [README.md](README.md) 了解换机启动、模型配置和现有执行范围。读 [design.md](design.md) 了解目标架构。
+- 用 Node.js 24 运行 `node --test`。用 `node src/server.mjs` 启动本机 UI。固定响应不需要 API key，演练输入在 [examples/report-handoff.md](examples/report-handoff.md)。
+- 工作流由产物推进。Controller 接收用户提交的设计版本，控制 Planner、DAG、Actor、Critic 和最终 Audit。用户只做设计和终验。在 [skills/](skills/) 查看五种交接约定。
+- 入口是 `src/server.mjs`，状态机和 SQLite 存储在 `src/controller.mjs`，模型适配器在 `src/runners.mjs`，操作台在 `web/`。涉及调度或凭据的改动要覆盖 `test/`。
+- 项目数据、运行数据库和服务凭据留在本机。固定响应可以随时验证。使用真实模型前确认操作者选择的路由、输入证据范围和调用预算。
+- 目前真实执行器产出报告，候选代码分支、CI 与部署按设计留作后续交付适配器。

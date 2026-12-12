@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software Factory</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header><strong>Software Factory</strong><nav><span id="health" aria-live="polite">连接中</span><button id="settings">模型连接</button></nav></header>
+<main>
+  <section class="rail">
+    <h2>运行记录</h2>
+    <button class="primary" id="create">提交设计</button>
+    <div id="runs"></div>
+  </section>
+  <section id="workspace">
+    <div id="error" role="alert" hidden></div>
+    <div id="content"></div>
+  </section>
+</main>
+<dialog id="submission">
+  <form id="submitForm">
+    <h2 id="submitTitle">提交设计</h2>
+    <label>Feature 名称<input id="featureTitle" required maxlength="180"></label>
+    <label>导入 design.md<input id="designFile" type="file" accept=".md,.txt,text/markdown,text/plain"></label>
+    <label>设计文档<textarea id="design" required maxlength="24000" rows="9"></textarea></label>
+    <label>证据包<textarea id="evidence" maxlength="18000" rows="3" placeholder="可选。真实模型会收到此处文本。"></textarea></label>
+    <label>运行模式<select id="mode"><option value="fixed">固定响应 · 无模型费用</option><option value="live">真实模型 · 计入服务额度</option></select></label>
+    <fieldset id="liveOptions" hidden>
+      <legend>模型路由</legend>
+      <label>Planner<select id="planner"></select></label>
+      <label>Actor<select id="actor"></select></label>
+      <label>Critic<select id="critic"></select></label>
+      <label>调用总上限<input id="maxCalls" type="number" min="3" max="40" value="10" required></label>
+    </fieldset>
+    <p class="message" id="submitError" role="alert"></p>
+    <div class="actions"><button type="button" data-close="submission">取消</button><button class="primary" type="submit">提交并开始规划</button></div>
+  </form>
+</dialog>
+<dialog id="connections">
+  <h2>模型连接</h2>
+  <p>固定响应无需配置。HTTP key 仅保留在当前服务进程，服务重启后需重新输入。这里显示配置状态，调用结果记录在运行页。</p>
+  <div id="providers"></div>
+  <div class="actions"><button data-close="connections">关闭</button></div>
+</dialog>
+<dialog id="detail"><div id="taskDetail"></div><div class="actions"><button data-close="detail">关闭</button></div></dialog>
+</body>
+</html>
