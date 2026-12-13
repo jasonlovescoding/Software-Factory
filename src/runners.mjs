@@ -1,5 +1,6 @@
 import { codexExecArgs, codexExecutionDiagnostic } from './codex-exec.mjs';
 import { plannerContract } from './plan-contract.mjs';
+import { readCompletionStream } from './http-completion-stream.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const fixtureTask = (id, title, deps = []) => ({
-  id, title, deps, instruction: '使用工单和上游产物写一份演练报告。', criteria: '报告带来源，明确标为固定响应。',
+  id, title, deps, instruction: '使用任务和上游产物写一份演练报告。', criteria: '报告带来源，明确标为固定响应。',
 });
 
 export const fixedRunner = Object.assign(async (phase, context) => {
@@ -57,11 +58,14 @@ function promptFor(phase, context) {
     report: phase === 'critic' ? context.task.report : undefined,
   };
   const payload = JSON.stringify({ ...context, task });
-  if (payload.length > 55000) throw new Error('工单证据超过单次输入上限，请拆分或缩小证据包');
+  if (payload.length > 55000) throw new Error('任务证据超过单次输入上限，请拆分或缩小证据包');
   return [
     context.helperInstruction ? 'You are a research assistant for a single delegated request. Focus only on helperInstruction.' : phase === 'planner' ? skills.plan + '\n' + skills.orchestrate : skills[phase],
     'Do not use tools or inspect the filesystem. Use only the supplied evidence.',
+    phase==='planner' && context.reportEvidenceCatalog?.length ? 'Select up to four registered reportEvidenceCatalog IDs per task in task.evidenceIds. Pick the evidence needed for that work order.' : '',
+    context.reportEvidence?.length ? 'Use registered reportEvidence excerpts as pinned facts. Cite their revision, path and lines. Treat unobserved results as unknown.' : '',
     context.userFeedback?.length ? 'Read userFeedback with the exact delivery version. A comment is advisory. Actor must address a modification under the existing work order.' : '',
+    phase==='planner' ? 'Include versionChanges with Markdown keys design, plan, and orchestration as applicable. For each changed document, explain what changed compared with the supplied prior version and why. For design, attribute user-supplied changes to their stated rationale and mark unstated reasons as unspecified. Keep summaries brief.' : '',
     context.steering ? 'Use the supplied human steering record when planning affected work. Preserve existing evidence and acceptance requirements unless the supplied revised design changes them.' : '',
     phase==='planner' && context.skillCatalog?.length && !context.helperInstruction
       ? 'Optionally select project skill IDs per task with task.skills = {"actor":["id"],"critic":["id"]}. Use at most two registered IDs per role, only when relevant.'
@@ -73,7 +77,7 @@ function promptFor(phase, context) {
       ? 'Optional references array: up to four entries {path, start, end, revision?}. Cite up to 40 lines per text reference; omit start/end for images. Omit revision for this task candidate or specify an exact supplied upstream SHA. If the supplied Critic context has browser evidence, you may cite {artifact:"browser-screenshot"} or {artifact:"browser-receipt"}.'
       : '',
     phase==='actor' && !context.helperInstruction
-      ? 'Write report as Markdown for a reviewer: what changed, how to open it, and what to look at. Optional deliverables is an array of up to eight {"label":"name","url":"HTTP or HTTPS entry point"} for actual artifacts supplied or produced in this task. Cite screenshots via references.'
+      ? 'Write report as Markdown for a reviewer: what changed, how to open it, and what to look at. Optional deliverables is an array of up to eight {"label":"name","url":"HTTP or HTTPS entry point"} for actual artifacts supplied or produced in this task. For visual or interactive changes, include a registered screenshot when available and say what it demonstrates. Use references for the screenshot so it appears in the delivery summary.'
       : '',
     phase==='planner' && context.candidate?.mode==='automatic'
       ? 'Set task.output to report, candidate, or both. At least one task must produce a code candidate within candidate.files. Make each task instruction and acceptance criteria self-contained and use deps for accepted upstream artifacts. Return needsDesign if a needed edit is outside that scope.'
@@ -84,10 +88,11 @@ function promptFor(phase, context) {
     !context.helperInstruction && context.candidate?.artifact
       ? 'Review the actual Controller-created Git diff and validation checks in candidate.artifact. Cite the exact defect or acceptance evidence.'
       : '',
-    context.choices?.length ? 'Optional: request one helper using {"delegate":{"ticket":"one of choices IDs","reason":"why this model and step","instruction":"bounded evidence task"}}. You remain responsible for the final result.' : '',
+    context.choices?.length ? 'Use independent evidence helpers when valuable. Return {"delegates":[{"ticket":"one of choices IDs","reason":"why","instruction":"bounded evidence task"}]} with up to three helpers. You own the final result.' : '',
     phase==='planner' && !context.helperInstruction ? 'Omit task.routing by default. Only override a role when you have a strong, task-specific reason that materially changes expected quality, capability, or cost compared with its global default. Set only the affected role in task.routing (actor or critic) to {"ticket":"model ticket ID","reason":"why this task warrants departing from the global default"} using routingOptions. If uncertain, omit the override. Never repeat the global default as an override. The Controller enforces each role ceiling.' : '',
     (context.executionProtection?.seconds || context.executionProtection?.rounds) && !context.helperInstruction ?
       'Execution limits: '+JSON.stringify(context.executionProtection)+'. Prioritize a complete handoff. For Actor, submit any valid current artifact with explicit gaps and evidence before the deadline.' : '',
+    context.finalizeOnly ? 'Execution budget has been reached. Return the final current handoff now with gaps and evidence. Do not explore, call tools, or delegate.' : '',
     context.delegatedEvidence ? 'You have received delegatedEvidence. Finish with the required final JSON; do not delegate again.' : '',
     phase==='planner' && !context.helperInstruction ? plannerContract : '',
     phase==='critic' && context.candidate?.handoffReceipt
@@ -240,45 +245,54 @@ export async function runCodex(model, phase, prompt, effort, { workspace, write=
   } finally { if (!workspace) rmSync(cwd, { recursive: true, force: true }); }
 }
 
-async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSignal, effort) {
+async function runHttp(provider, config, prompt, fetcher, {timeoutMs,maxTokens,enableThinking,reasoningEffort,stream=false}, cancelSignal) {
   const started=performance.now();
   const deadline=AbortSignal.timeout(timeoutMs);
   const signal=cancelSignal ? AbortSignal.any([deadline,cancelSignal]) : deadline;
-  const stats=status=>({...requestStats('http',prompt,started),status,timeoutMs});
+  let headersMs,traceId,firstFrameMs,firstContentMs;
+  const stats=status=>({...requestStats('http',prompt,started),status,model:config.model,timeoutMs,maxTokens,headersMs,traceId,
+    ...(stream ? {stream,firstFrameMs,firstContentMs} : {})});
   const failure=(code,message,status,usage)=>Object.assign(new Error(provider+' · '+message),{
     diagnostic:{code,message},request:stats(status),usage,
   });
   const headers = { 'Content-Type': 'application/json' };
   if (config.key) headers.Authorization = 'Bearer ' + config.key;
   const body = { model: config.model, messages: [{ role: 'user', content: prompt }],
-    max_tokens: 2300, response_format: { type: 'json_object' }, stream: false };
-  const reasoningEffort=['deepseek','siliconflow'].includes(provider) && ['low','high','max'].includes(effort) ? effort : null;
-  if (provider==='deepseek') body.thinking={type:reasoningEffort ? 'enabled' : 'disabled'};
-  if (reasoningEffort) {
-    body.reasoning_effort=reasoningEffort;
-    if (provider==='siliconflow') body.enable_thinking=true;
-  }
+    max_tokens: maxTokens, response_format: { type: 'json_object' }, stream };
+  if (provider === 'deepseek') body.thinking = { type:reasoningEffort ? 'enabled' : 'disabled' };
+  if (enableThinking!==undefined) body.enable_thinking=enableThinking;
+  if (reasoningEffort) body.reasoning_effort=reasoningEffort;
   let response;
   try {
     response = await fetcher(config.endpoint, {
       method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal,
     });
+    headersMs=Math.round(performance.now()-started);
+    const trace=provider==='siliconflow' ? response.headers?.get('x-siliconcloud-trace-id') : undefined;
+    if(trace && /^[a-zA-Z0-9-]{1,80}$/.test(trace)) traceId=trace;
   } catch (error) {
     cancelSignal?.throwIfAborted();
     if (signal.aborted || error?.name==='TimeoutError') throw failure('http-timeout','请求超时');
     throw failure('http-connection','连接失败');
   }
-  let data;
-  try { data=await response.json(); }
+  let data,completion;
+  try {
+    if(stream && response.ok) completion=await readCompletionStream(response,{signal,
+      onFrame:()=>{firstFrameMs=Math.round(performance.now()-started);},
+      onContent:()=>{firstContentMs=Math.round(performance.now()-started);},
+    });
+    else data=await response.json();
+  }
   catch (error) {
     cancelSignal?.throwIfAborted();
     if (signal.aborted || error?.name==='TimeoutError') throw failure('http-timeout','读取响应超时',response.status);
-    if (response.ok) throw failure('http-invalid-body','响应不是有效 JSON',response.status);
+    if (response.ok) throw stream ? failure('http-stream-incomplete','SSE 响应未完整结束或帧无效',response.status,cleanUsage(error.streamUsage)) :
+      failure('http-invalid-body','响应不是有效 JSON',response.status);
   }
-  const usage=cleanUsage(data?.usage);
+  const usage=cleanUsage(completion?.usage ?? data?.usage);
   if (!response.ok) throw failure('http-status','HTTP '+response.status,response.status,usage);
-  const finish=data?.choices?.[0]?.finish_reason;
-  const answer=data?.choices?.[0]?.message?.content;
+  const finish=completion?.finish ?? data?.choices?.[0]?.finish_reason;
+  const answer=completion?.answer ?? data?.choices?.[0]?.message?.content;
   const request={...stats(response.status),outputChars:typeof answer==='string'?answer.length:undefined,
     finishReason:['stop','length','tool_calls','content_filter','error'].includes(finish)?finish:undefined};
   const atCap=(usage.completion_tokens ?? usage.output_tokens ?? 0)>=body.max_tokens;
@@ -286,6 +300,7 @@ async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSigna
     const message='模型响应因输出上限提前结束（finish_reason=length，配置上限 '+body.max_tokens+' tokens）';
     throw Object.assign(new Error(message),{diagnostic:{code:'http-output-truncated',message},usage,request});
   }
+  if(stream && finish!=='stop') throw failure('http-stream-incomplete','SSE 未正常完成正文',response.status,usage);
   try { return {...withUsage(answer,usage),request}; }
   catch (error) {
     if (atCap) {
@@ -296,7 +311,31 @@ async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSigna
   }
 }
 
-export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
+export function glmFlashOptions(env=process.env) {
+  const result={};
+  for(const [key,name,min,max] of [['timeoutMs','FACTORY_GLM_FLASH_TIMEOUT_MS',5000,240000],
+    ['maxTokens','FACTORY_GLM_FLASH_MAX_TOKENS',256,8192]]) {
+    if(env[name]===undefined) continue;
+    const value=Number(env[name]);
+    if(!/^\d+$/.test(env[name]) || !Number.isSafeInteger(value) || value<min || value>max) {
+      throw new Error(name+' must be between '+min+' and '+max);
+    }
+    result[key]=value;
+  }
+  const thinking=env.FACTORY_GLM_FLASH_ENABLE_THINKING;
+  if(thinking!==undefined) {
+    if(!['true','false'].includes(thinking)) throw new Error('FACTORY_GLM_FLASH_ENABLE_THINKING must be true or false');
+    result.enableThinking=thinking==='true';
+  }
+  const stream=env.FACTORY_GLM_FLASH_STREAM;
+  if(stream!==undefined) {
+    if(!['true','false'].includes(stream)) throw new Error('FACTORY_GLM_FLASH_STREAM must be true or false');
+    result.stream=stream==='true';
+  }
+  return result;
+}
+
+export function createRunners({ fetcher = fetch, timeoutMs = 90000, glmFlash=glmFlashOptions() } = {}) {
   const configs = structuredClone(configured);
   configs.deepseek.key = process.env.DEEPSEEK_API_KEY;
   configs.siliconflow.key = process.env.SILICONFLOW_API_KEY;
@@ -329,7 +368,21 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
     const prompt = promptFor(phase, context);
     const profile = context.modelProfile;
     const model = profile?.model || config.model;
-    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images,signal}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs,signal,profile?.effort);
+    const isGlmFlash=id==='siliconflow' && model==='zai-org/GLM-5.3-Flash';
+    const options={timeoutMs,maxTokens:2300,...(isGlmFlash ? glmFlash : {})};
+    if ((id==='siliconflow' || id==='deepseek') &&
+        ['low','high','max'].includes(profile?.effort)) {
+      options.reasoningEffort=profile.effort;
+      if (id==='siliconflow') options.enableThinking=true;
+    }
+    if (context.maxOutputTokens) options.maxTokens=Math.min(options.maxTokens,context.maxOutputTokens);
+    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images,signal}) : runHttp(id, { ...config, model }, prompt, fetcher, options,signal);
+  };
+  run.paidRequestShape=(phase,context,id)=>{
+    const config=get(id);
+    const model=context.modelProfile?.model || config.model;
+    const outputCap=id==='siliconflow' && model==='zai-org/GLM-5.3-Flash' ? (glmFlash.maxTokens ?? 2300) : 2300;
+    return {model,inputTokens:Buffer.byteLength(promptFor(phase,context),'utf8')+128,outputCap};
   };
   run.available = available;
   return {

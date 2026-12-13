@@ -11,3 +11,5 @@ For a rejection, include an optional structured failure with a stable criterion 
 When the supplied evidence is sufficient but you cannot independently evaluate a specific criterion, return accepted:null with failure.kind=review_capability and explain the limitation. Missing evidence warrants a rejection and a request for evidence. The Controller decides whether a stronger reviewer is available.
 
 Use the exact same `task-<id>.md` as the Actor. Return a concrete review artifact for this task, pointing to evidence. If the issue persists after the allowed retries, write the remaining gap and plausible next decision clearly so the Controller can bind that analysis into `post-mortem-task-<id>.md` for Planner.
+
+When independent verification can be split safely, use the Controller-listed evidence helpers at or below your actual model. You own the verdict. Identify concrete Actor errors separately from missing inputs, infrastructure problems, or unclear design. At the terminal review describe the remaining gap, cite the exact evidence, and propose a scoped patch, a new plan, or a Designer decision.

@@ -16,7 +16,7 @@ test('Actor and Critic share an immutable task brief; Planner receives terminal 
     assert.equal(context.workOrder.name,'task-baseline.md');
     original??=context.workOrder.markdown;
     assert.equal(context.workOrder.markdown,original);
-    assert.match(original,/设计 rev 1 · 计划 rev 1/);
+    assert.match(original,/epoch 0 \/ ver 0 \/ rev 0/);
     assert.equal(context.failures,undefined);
     if(phase==='critic') return {accepted:false,reason:'Rejection '+(++reviews)};
     if(reviews) {
@@ -49,4 +49,17 @@ test('Actor and Critic share an immutable task brief; Planner receives terminal 
     await new Promise(resolve=>server.close(resolve));
     ctl.close();
   }
+});
+
+test('late review remains attached to the explicitly identified Actor delivery',async()=>{
+  const {taskDeliveries}=await import('../src/task-artifacts.mjs');
+  const task={id:'reviewed',attempts:[
+    {id:'first',phase:'actor',report:'First',revision:'sha-first'},
+    {id:'second',phase:'actor',report:'Second',revision:'sha-second'},
+    {id:'late-review',phase:'critic',actorAttemptId:'first',reviewedRevision:'sha-first',reason:'First review'},
+    {id:'stale-sha',phase:'critic',actorAttemptId:'second',reviewedRevision:'sha-first',reason:'Wrong candidate'},
+  ]};
+  const [first,second]=taskDeliveries(task);
+  assert.equal(first.review.id,'late-review');
+  assert.equal(second.review,undefined);
 });

@@ -9,46 +9,27 @@ const submit={title:'Visual task',design:'Align the edges'};
 const delivered=ctl=>taskDeliveries(ctl.list()[0].plans.at(-1).tasks[0]).findLast(item=>item.report);
 const feedback=(run,attemptId,action)=>({id:run.id,planRev:1,taskId:'visual',attemptId,action,note:'Fix the west edge',evidence:'West view'});
 
-test('comment reaches Critic and modification leaves in-flight Critic uninterrupted',async()=>{
-  let unblock,reviewStarted;
-  const reviewGate=new Promise(resolve=>{unblock=resolve;});
-  const ready=new Promise(resolve=>{reviewStarted=resolve;});
-  let actorCalls=0,reviewCalls=0;
+test('Actor accepts feedback before first dispatch and Critic permits only escalation',async()=>{
   const runner=Object.assign(async(phase,context)=>{
     if(phase==='planner') return {plan:'Plan',tasks:[spec]};
-    if(phase==='actor') {
-      actorCalls++;
-      if(actorCalls===2) assert.deepEqual(context.userFeedback.map(item=>item.action),['modification']);
-      return {report:'Candidate '+actorCalls};
-    }
-    assert.deepEqual(context.userFeedback.map(item=>item.action),reviewCalls ? [] : ['comment']);
-    if(++reviewCalls===1) {
-      reviewStarted();
-      await reviewGate;
-    }
+    if(phase==='actor') return {report:'Candidate'};
+    assert.deepEqual(context.userFeedback.map(item=>item.action),['comment']);
     return {reason:'Reviewed',accepted:true};
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
   try {
     const run=ctl.submit(submit);
     await ctl.tick();
+    assert.equal(ctl.submitTaskFeedback(feedback(run,undefined,'comment')).state,'executing');
     await ctl.tick();
-    const original=delivered(ctl).actorAttemptId;
-    assert.equal(ctl.submitTaskFeedback(feedback(run,original,'comment')).state,'executing');
-    const review=ctl.tick();
-    await ready;
-    assert.equal(ctl.submitTaskFeedback(feedback(run,original,'modification')).state,'steering_pending');
-    await ctl.tick();
-    assert.equal(actorCalls,1);
-    unblock();
-    await review;
+    const attemptId=delivered(ctl).actorAttemptId;
+    for(const action of ['comment','modification']) {
+      assert.throws(()=>ctl.submitTaskFeedback(feedback(run,attemptId,action)),/状态不允许/);
+    }
     await ctl.drain();
-    assert.equal(ctl.get(run.id).state,'audit');
-    assert.equal(actorCalls,2);
-    assert.equal(reviewCalls,2);
-    const versions=taskDeliveries(ctl.get(run.id).plans[0].tasks[0]);
-    assert.equal(versions[0].feedback.length,2);
-    assert.throws(()=>ctl.submitTaskFeedback(feedback(run,original,'modification')),/最新交付/);
+    for(const action of ['comment','modification','escalation']) {
+      assert.throws(()=>ctl.submitTaskFeedback(feedback(run,attemptId,action)),/状态不允许/);
+    }
   } finally {ctl.close();}
 });
 
@@ -67,7 +48,8 @@ test('escalation goes to Planner first and a design decision is carried to its r
   const ctl=openController(':memory:',runner);
   try {
     const run=ctl.submit(submit);
-    await ctl.drain();
+    await ctl.tick();
+    await ctl.tick();
     ctl.submitTaskFeedback(feedback(run,delivered(ctl).actorAttemptId,'escalation'));
     await ctl.drain();
     assert.equal(ctl.get(run.id).state,'needs_design');
@@ -80,7 +62,7 @@ test('escalation goes to Planner first and a design decision is carried to its r
   } finally {ctl.close();}
 });
 
-test('modification redoes downstream outputs through the existing work orders without Planner',async()=>{
+test('queued Actor accepts modification without replanning or starting blocked downstream early',async()=>{
   let plannerCalls=0;
   const actors=[];
   const runner=Object.assign(async(phase,context)=>{
@@ -94,12 +76,12 @@ test('modification redoes downstream outputs through the existing work orders wi
   const ctl=openController(':memory:',runner);
   try {
     const run=ctl.submit(submit);
-    await ctl.drain();
-    ctl.submitTaskFeedback(feedback(run,delivered(ctl).actorAttemptId,'modification'));
+    await ctl.tick();
+    ctl.submitTaskFeedback(feedback(run,undefined,'modification'));
     await ctl.drain();
     assert.equal(ctl.get(run.id).state,'audit');
     assert.equal(plannerCalls,1);
-    assert.deepEqual(actors,['visual','downstream','visual','downstream']);
+    assert.deepEqual(actors,['visual','downstream']);
     assert.equal(ctl.get(run.id).plans[0].tasks[1].state,'accepted');
   } finally {ctl.close();}
 });

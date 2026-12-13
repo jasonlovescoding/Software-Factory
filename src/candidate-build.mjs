@@ -1,9 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const buildHash=bytes=>createHash('sha256').update(bytes).digest('hex');
+export const buildInfrastructure=(reason,message)=>Object.assign(new Error(message),{
+  code:'candidate-build-infrastructure',diagnostic:{code:'candidate-build-'+reason,message},
+});
 const safePath=path=>typeof path==='string' && path.length<220 && !/[\\:\u0000-\u001f]/u.test(path) &&
   path.split('/').every(part=>part && part!=='.' && part!=='..' && !/[ .]$/.test(part) &&
     !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
@@ -20,7 +23,7 @@ function regular(root,path) {
 export function createCandidateBuild(workspace,config,editable,runCommand=execFileSync) {
   if (!config) return;
   const {codex,script,scriptSha256,outputs,normalizeLf=[],dependencies=[]}=config;
-  if (typeof codex!=='string' || !isAbsolute(codex) || !safePath(script) || !/^[a-f0-9]{64}$/.test(scriptSha256) ||
+  if (typeof codex!=='string' || (codex!=='codex' && !isAbsolute(codex)) || !safePath(script) || !/^[a-f0-9]{64}$/.test(scriptSha256) ||
       !Array.isArray(outputs) || !outputs.length || outputs.length>16 || !Array.isArray(normalizeLf) ||
       !Array.isArray(dependencies) || dependencies.length>8 ||
       ![...outputs,...normalizeLf].every(safePath) ||
@@ -29,11 +32,60 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
       !dependencies.every(item=>safePath(item?.target) && typeof item.source==='string' && isAbsolute(item.source))) {
     throw new Error('Invalid candidate build profile');
   }
-  return changes=>{
-    const staging=mkdtempSync(join(dirname(workspace),'.factory-build-'));
+  const commandArgs=['-a','never','-c','windows.sandbox=mxc','sandbox','--include-managed-config',
+    '--permission-profile',':workspace','--',process.execPath];
+
+  function buildEnv() {
     const env={...process.env};
-    delete env.NODE_OPTIONS;
+    for(const key of ['NODE_OPTIONS','OPENAI_API_KEY','CODEX_API_KEY','DEEPSEEK_API_KEY','SILICONFLOW_API_KEY']) delete env[key];
+    return env;
+  }
+
+  function preflight({probe=true}={}) {
+    const executable=process.env.FACTORY_BUILD_CODEX_EXECUTABLE || codex;
+    if(executable!=='codex' && !isAbsolute(executable)) throw buildInfrastructure('runtime','固定构建运行时需使用绝对路径或 codex');
     try {
+      if(isAbsolute(executable) && !statSync(executable).isFile()) throw Error();
+      if(isAbsolute(executable)) accessSync(executable);
+    } catch {
+      throw buildInfrastructure('runtime','固定构建的 Codex CLI 不可用。检查安装路径或 FACTORY_BUILD_CODEX_EXECUTABLE。');
+    }
+    for(const [index,{source}] of dependencies.entries()) {
+      try {
+        const info=statSync(source);
+        if(!info.isFile() && !info.isDirectory()) throw Error();
+        accessSync(source);
+      } catch {
+        throw buildInfrastructure('dependency','固定构建缺少可读的已登记依赖 #'+(index+1)+'。');
+      }
+    }
+    try {
+      const bytes=execFileSync('git',['-C',workspace,'show','HEAD:'+script],{
+        windowsHide:true,timeout:5000,maxBuffer:128*1024,stdio:'pipe',env:buildEnv(),
+      });
+      if(buildHash(bytes)!==scriptSha256) throw Error();
+    } catch {
+      throw buildInfrastructure('script','固定构建脚本不存在或哈希不匹配。');
+    }
+    if(probe) {
+      try {
+        runCommand(executable,[...commandArgs,'--version'],{
+          cwd:workspace,env:buildEnv(),timeout:10000,windowsHide:true,stdio:'pipe',
+        });
+      } catch {
+        throw buildInfrastructure('runtime','固定构建的 Codex CLI / MXC 没能启动 Node。检查运行时后重试。');
+      }
+    }
+    return executable;
+  }
+
+  const build=changes=>{
+    const executable=preflight({probe:false});
+    let staging;
+    let phase='staging';
+    const env=buildEnv();
+    try {
+      staging=mkdtempSync(join(dirname(workspace),'.factory-build-'));
       execFileSync('git',['-C',workspace,'-c','core.autocrlf=false','checkout-index','--all','--prefix='+staging.replaceAll('\\','/')+'/'],{
         timeout:30000,windowsHide:true,stdio:'pipe',env,
       });
@@ -55,10 +107,11 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
         if(parent==='..' || parent.startsWith('..'+sep)) throw new Error('Build dependency escapes staging');
         cpSync(source,destination,{recursive:true,dereference:true,force:false,errorOnExist:true});
       }
-      runCommand(codex,['-a','never','-c','windows.sandbox=mxc','sandbox','--include-managed-config',
-        '--permission-profile',':workspace','--',process.execPath,script],{
+      phase='build';
+      runCommand(executable,[...commandArgs,script],{
         cwd:staging,env,timeout:60000,windowsHide:true,stdio:'pipe',
       });
+      phase='outputs';
       let total=0;
       const generated=new Map();
       const files=outputs.map(path=>{
@@ -72,8 +125,19 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
         return {path,bytes:size,before,after};
       });
       return {generated,build:{exitCode:0,script,scriptSha256,files}};
+    } catch(error) {
+      if(phase==='staging') throw buildInfrastructure('staging','固定构建无法准备暂存目录或已登记的输入依赖。');
+      if(phase==='build' && (typeof error.status!=='number' ||
+          /windows sandbox failed|provisioning service|client approval request failed|sandbox initialization failed/i.test(String(error.stderr ?? '')))) {
+        throw buildInfrastructure('runtime','固定构建运行时未能完成。检查 Codex CLI、MXC 或本机执行超时。');
+      }
+      if(['EACCES','EPERM','EIO','ENOSPC'].includes(error.code)) {
+        throw buildInfrastructure('filesystem','本机文件系统无法读写固定构建产物。');
+      }
+      throw error;
     } finally {
-      rmSync(staging,{recursive:true,force:true});
+      if(staging) rmSync(staging,{recursive:true,force:true});
     }
   };
+  return Object.assign(build,{preflight});
 }

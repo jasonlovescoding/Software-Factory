@@ -9,21 +9,17 @@ export function taskFeedbackRecord(run,input,{id,at}) {
   const version=versions.find(item=>item.actorAttemptId===input.attemptId && item.actorAttemptId);
   const note=typeof input.note==='string' ? input.note.trim() : '';
   const evidence=typeof input.evidence==='string' ? input.evidence.trim() : '';
-  if(!Object.hasOwn(feedbackActions,input.action) || !version || !note || note.length>2000 || evidence.length>400) {
-    throw new Error('反馈需要指定交付版本和 1–2000 字的说明，证据位置最多 400 字');
+  if (!Object.hasOwn(feedbackActions,input.action) || !note || note.length>2000 || evidence.length>400) {
+    throw new Error('反馈说明须为 1–2000 字，证据位置最多 400 字');
   }
-  if(input.action!=='comment') {
-    const current=versions.findLast(item=>item.report || item.actorError || item.review);
-    const states=input.action==='escalation' ? ['executing','waiting','audit','awaiting_candidate','needs_design'] :
-      ['executing','waiting','audit','awaiting_candidate'];
-    const isRunningActor=versions.at(-1)===version && version.actorRunning;
-    if(plan!==run.plans.at(-1) || (!isRunningActor && current?.actorAttemptId!==version.actorAttemptId) ||
-        !states.includes(run.state) || run.steering?.status==='pending') {
-      throw new Error('阻塞动作只适用于当前工单的最新交付，或已有动作正在等待交接');
-    }
+  if (!canGiveTaskFeedback(run,plan,task,input.action)) throw new Error('当前任务状态不允许此反馈');
+  const latestDelivery=versions.findLast(item=>item.report || item.actorError || item.review);
+  const queuedActor=input.attemptId==null && effectiveTaskState(task,plan.tasks)==='ready';
+  if (!queuedActor && (!version || (version!==versions.at(-1) && version!==latestDelivery))) {
+    throw new Error('反馈只适用于最新交付或当前执行');
   }
-  return {task,record:{id,at,action:input.action,planRev:plan.rev,taskId:task.id,attemptId:version.actorAttemptId,
-    revision:version.revision,version:version.number,note,evidence}};
+  return {task,record:{id,at,action:input.action,planRev:plan.rev,taskId:task.id,attemptId:version?.actorAttemptId,
+    revision:version?.revision,version:version?.number,note,evidence}};
 }
 
 export function deliveryLinks(input) {
@@ -42,7 +38,12 @@ export function taskDeliveries(task) {
   const versions=[];
   for(const attempt of task.attempts ?? []) {
     if(attempt.phase==='actor') versions.push({actor:attempt,reviews:[]});
-    if(attempt.phase==='critic' && versions.length) versions.at(-1).reviews.push(attempt);
+    if(attempt.phase==='critic' && versions.length) {
+      const delivery=attempt.actorAttemptId ? versions.find(item=>item.actor.id===attempt.actorAttemptId) : versions.at(-1);
+      if(delivery && (!attempt.reviewedRevision || !delivery.actor.revision || attempt.reviewedRevision===delivery.actor.revision)) {
+        delivery.reviews.push(attempt);
+      }
+    }
   }
   if(!versions.length && task.report) versions.push({actor:{report:task.report},reviews:[]});
   return versions.map(({actor,reviews},index)=>{
@@ -57,7 +58,7 @@ export function taskDeliveries(task) {
         actor.status==='interrupted' ? '已中断' : actor.status==='error' ? '执行失败' : report ? '待评审' : '待交付',
       report,actorProvider:actor.provider,actorError:actor.error,review,reviewHistory:reviews.filter(item=>item!==review && item.reason),
       failure,links:actor.deliveryLinks ?? [],references:[actor,...reviews].flatMap(item=>item.references ?? []),
-      feedback:(task.userFeedback ?? []).filter(item=>item.attemptId===actor.id),
+      feedback:(task.userFeedback ?? []).filter(item=>item.attemptId===actor.id || (!item.attemptId && reviews.some(review=>review.id===item.deliveredTo))),
     };
   });
 }
@@ -102,12 +103,12 @@ export function taskWorkOrder(run, plan, task) {
     '- '+role+' · '+item.id+' · '+item.sections.join(' / ')+' · SHA-256 '+item.sha256));
   const markdown=[
     '# '+task.title,
-    '工单：'+task.id+' · 设计 rev '+run.designRev+' · 计划 rev '+plan.rev,
+    '任务：'+(task.number ? 'T-'+task.number+' · ' : '')+task.id+' · '+(plan.version ? 'epoch '+plan.version.epoch+' / ver '+plan.version.ver+' / rev '+plan.version.rev : '设计 rev '+run.designRev+' · 计划 rev '+plan.rev),
     '## 执行要求\n\n'+task.instruction,
     '## 验收标准\n\n'+task.criteria,
-    '## 输入\n\n'+['- 本工单登记的证据',...inputs].join('\n'),
+    '## 输入\n\n'+['- 本任务登记的证据',...inputs].join('\n'),
     ...(skills.length ? ['## 挂载技能\n\n'+skills.join('\n')] : []),
-    '## 交付\n\n'+({candidate:'Git 候选',both:'Git 候选和报告',report:'报告'}[task.output] ?? '报告')+'与可复验证据，由独立 Critic 按本工单验收。',
+    '## 交付\n\n'+({candidate:'Git 候选',both:'Git 候选和报告',report:'报告'}[task.output] ?? '报告')+'与可复验证据，由独立 Critic 按本任务验收。',
   ].join('\n\n')+'\n';
   return {name,markdown};
 }
@@ -118,4 +119,50 @@ export function latestTaskReview(task) {
   if (!last) return undefined;
   return {name:'review-task-'+task.id+'-'+reviews.length+'.md',
     markdown:'# 独立评审\n\n'+(last.accepted?'通过':'退回')+'\n\n'+last.reason+'\n'};
+}
+
+export function unmetTaskDependencies(task, tasks) {
+  return (task.deps ?? []).filter(id=>!tasks.some(item=>item.id===id && item.state==='accepted'));
+}
+
+export function effectiveTaskState(task, tasks) {
+  return task.state==='ready' && unmetTaskDependencies(task,tasks).length ? 'blocked' : task.state;
+}
+
+export function taskNeedsHuman(task,run) {
+  if(!run || !task) return false;
+  if(run.interventions) return run.interventions.some(item=>item.taskId===task.id && item.severity==='error');
+  if(run.state==='needs_design' && task.state==='failed') return true;
+  if(run.steering?.status==='design' && run.steering.taskId===task.id) return true;
+  if(task.state==='build_wait') return true;
+  const last=task.attempts?.at(-1);
+  return Boolean(run.state==='waiting' && run.notice && task.state!=='accepted' &&
+    last?.status==='error' && last.error===run.notice);
+}
+
+export function taskDisplayState(task,tasks,run) {
+  if(taskNeedsHuman(task,run)) return 'blocked';
+  const state=effectiveTaskState(task,tasks);
+  if(state==='failed' || state==='blocked') return 'pending';
+  if(task.infrastructureRetry || ['transport_wait','build_wait'].includes(state)) return 'retrying';
+  if(['ready','acting'].includes(state)) return 'actor running';
+  if(['submitted','reviewing'].includes(state)) return 'critic running';
+  if(state==='accepted') return 'approved';
+  return 'pending';
+}
+
+export function canGiveTaskFeedback(run,plan,task,action) {
+  if(!task || !plan || plan!==run.plans.at(-1) || run.state!=='executing' || run.steering?.status==='pending') return false;
+  const state=taskDisplayState(task,plan.tasks,run);
+  return state==='actor running' || (state==='critic running' && action==='escalation');
+}
+
+export function fillLegacyTaskNumbers(run) {
+  const byId=new Map();
+  let high=Math.max(run.taskNumberStart ?? 0,...run.plans.flatMap(plan=>plan.tasks.map(task=>task.number ?? 0)));
+  for(const plan of run.plans) for(const task of plan.tasks) {
+    task.number ??= byId.get(task.id) ?? ++high;
+    byId.set(task.id,task.number);
+  }
+  return run;
 }

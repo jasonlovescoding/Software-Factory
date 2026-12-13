@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizedUsage, summarizeUsage, observedColumns, budgetStatus } from '../web/usage.mjs';
+import { normalizedUsage, summarizeUsage, observedColumns, budgetStatus, plannerAttemptsForPlan } from '../web/usage.mjs';
 
 test('counts input once and preserves unknown token totals',()=>{
   assert.deepEqual(normalizedUsage({input_tokens:120,cached_input_tokens:90,output_tokens:35,reasoning_output_tokens:15}),
@@ -57,12 +57,12 @@ test('empty metrics are omitted and legitimate zeroes are retained',()=>{
   assert.deepEqual(observedColumns([{durationMs:0,turnsStarted:0}],columns),columns);
 });
 
-test('same Planner model and effort aggregate, distinct efforts produce separate rows',()=>{
+test('same Planner model aggregates across reasoning efforts',()=>{
   const source={provider:'codex',phase:'planner',model:'gpt-6.2-sol'};
   const {roleModels,roles}=summarizeUsage([{plans:[],plannerAttempts:[
-    {...source,effort:'medium'},{...source,effort:'medium'},{...source,effort:'low'}
+    {...source,effort:'medium',usage:{total_tokens:100}},{...source,effort:'medium',usage:{total_tokens:50}},{...source,effort:'low',usage:{total_tokens:25}}
   ]}]);
-  assert.deepEqual(roleModels.map(row=>[row.effort,row.calls]),[['medium',2],['low',1]]);
+  assert.deepEqual(roleModels.map(row=>[row.model,row.calls,row.total]),[['gpt-6.2-sol',3,175]]);
   assert.deepEqual(roles.map(row=>[row.phase,row.calls]),[['planner',3]]);
 });
 
@@ -73,4 +73,40 @@ test('observation distinguishes confirmed threshold hits from incomplete or miss
   assert.equal(budgetStatus({total:null,withTotal:0,calls:2},budget).label,'未上报');
   assert.equal(budgetStatus({total:0,withTotal:2,calls:2},budget).label,'未触线');
   assert.equal(budgetStatus({total:200,withTotal:2,calls:2},0),null);
+});
+
+
+test('Planner attempts follow the DAG they publish, with safe legacy attribution',()=>{
+  const plans=[{rev:1},{rev:2}];
+  const first={status:'finished'},second={status:'finished'};
+  const known={status:'finished',planVer:2,targetPlanVer:2};
+  const error={status:'error',targetPlanVer:2};
+  assert.deepEqual(plannerAttemptsForPlan({plans,plannerAttempts:[first,second]},plans[1]),[second]);
+  assert.deepEqual(plannerAttemptsForPlan({plans,plannerAttempts:[first]},plans[1]),[]);
+  assert.deepEqual(plannerAttemptsForPlan({plans,plannerAttempts:[first,error,known]},plans[1]),[error,known]);
+  assert.deepEqual(plannerAttemptsForPlan({plans,plannerAttempts:[first,error,known]},plans[0]),[first]);
+});
+
+test('estimates token fees by actual provider, retaining currencies and excluding subscription usage',()=>{
+  const attempts=[
+    {id:'a',phase:'actor',provider:'siliconflow',model:'zai-org/GLM-5.3-Flash',usage:{prompt_tokens:1_000_000,prompt_cache_hit_tokens:500_000,completion_tokens:1_000_000}},
+    {id:'b',phase:'critic',provider:'deepseek',model:'deepseek-flash',usage:{prompt_tokens:0,completion_tokens:1_000_000}},
+    {id:'c',phase:'planner',provider:'codex',model:'gpt-6.2-sol',usage:{input_tokens:1_000_000,output_tokens:1_000_000}},
+    {id:'d',phase:'actor',provider:'siliconflow',model:'unknown'},
+  ];
+  const stats=summarizeUsage([{id:'run',plans:[{tasks:[{id:'task',attempts}]}]}]).total;
+  assert.deepEqual(stats.costs.USD,{min:.6,max:1.2});
+  assert.equal(stats.costs.CNY.min,3.315);
+  assert.equal(stats.costs.CNY.max,3.315);
+  assert.equal(stats.subscription,1);
+  assert.equal(stats.unpriced,1);
+});
+
+test('price at dispatch remains reproducible when current prices differ',()=>{
+  const older={id:'old-price',models:{deepseek:{'deepseek-flash':[[10,20,2]]}}};
+  const attempt={id:'pricing',phase:'critic',provider:'deepseek',model:'deepseek-flash',pricingSnapshot:older,
+    usage:{prompt_tokens:1_000_000,prompt_cache_hit_tokens:500_000,completion_tokens:0}};
+  const {total}=summarizeUsage([{id:'run',plans:[{tasks:[{id:'task',attempts:[attempt]}]}]}]);
+  assert.deepEqual(total.recordedCosts.USD,{min:6,max:6});
+  assert.notDeepEqual(total.costs.USD,total.recordedCosts.USD);
 });

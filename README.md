@@ -59,6 +59,10 @@ Controller 校验压缩归档后才回收安全的 task 和集成 worktree。纯
 
 ## 运行
 
+固定构建在启动及派 Actor 前检查 Codex CLI、MXC、登记脚本哈希和依赖。缺失时工单显示「等待构建环境」，预检阶段不调用 Actor。若 Actor 已返回候选，Controller 保留该次编辑，通过「重新构建已有交付」复用已有结果。基础设施错误不扣候选返工次数。
+
+Windows 上可用 `FACTORY_BUILD_CODEX_EXECUTABLE` 指定当前 Codex CLI 的绝对路径，例如从 `(Get-Command codex).Source` 取得。这个运行时覆盖不改变现有候选 profile 的指纹。新 profile 的 `build.codex` 也可设为 `codex`，前提是 Node 进程可从 PATH 找到它。
+
 ### 效果与证据
 
 任务详情按 Actor 尝试显示交付报告、对应的 Critic 意见和已登记证据。Actor 的 `report` 使用 Markdown，可随结果提交至多八个 `deliverables`，每项提供 `label` 和 HTTP(S) `url`。可交试玩、对照图册或其他项目产物，工厂只提供入口。图片用现有的 `references` 登记，工单内显示经校验的证据。可下载每次交付的 Markdown。
@@ -92,6 +96,10 @@ Controller 校验压缩归档后才回收安全的 task 和集成 worktree。纯
 「模型梯度与连接」内可用「新增模型」按服务商筛选候选池。加入后可拖动排序，也可移出。若票卡仍被角色用作默认或最高档，先更换角色配置。工单已有的调度快照保留原梯度。候选池来自 `config/models.json`，新增目录项可用 `poolOnly: true` 让它只进入备选池，不自动进入梯度。
 
 选择 SiliconFlow 或 DeepSeek 后可点「刷新服务商目录」。工厂使用该实例已配置的 Key 读取官方模型列表，SiliconFlow 只请求文本对话模型。刷新不调用推理，也不改变启用梯度、排序和角色设置。已加入梯度的票卡会保留，即使某次刷新没有返回它。
+
+- SiliconFlow 的 `zai-org/GLM-5.3-Flash` 可通过 `FACTORY_GLM_FLASH_TIMEOUT_MS`（5000–240000）和 `FACTORY_GLM_FLASH_MAX_TOKENS`（256–8192）调整每次请求。未配置时仍使用 90000 ms 和 2300 tokens。仅在确认服务端支持时使用可选的 `FACTORY_GLM_FLASH_ENABLE_THINKING=true|false`。
+- 可用 `FACTORY_GLM_FLASH_STREAM=true` 在隔离实例试用 SSE。工厂记录响应头、首帧、首段正文及可用的 SiliconFlow Trace ID。必须收到正常结束原因、`[DONE]` 和有效完整 JSON，Controller 才处理交付。GLM Actor 超时或断流时只挂起当前工单，其他独立工单继续。在工单详情点「重试此工单」恢复，不会自动重试。
+- 报告实例可通过 `FACTORY_REPORT_EVIDENCE_PROFILE` 指向 JSON 清单，同时指定 `FACTORY_CANDIDATE_WORKSPACE` 作为读取 Git 对象的仓库。清单格式为 `{"revision":"完整提交 SHA","items":[{"id":"evidence-id","path":"relative/file.md","start":3,"end":10}]}`。Planner 只看索引，通过工单的 `evidenceIds` 选择至多四项，Actor 与 Critic 都收到对应的冻结摘录。生效于新提交的报告 Feature。
 
 ### 按工单挂载项目技能
 

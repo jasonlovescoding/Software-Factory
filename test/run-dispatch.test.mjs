@@ -82,7 +82,7 @@ test('lower caps count earlier attempts; lifting a cap resumes without replacing
     const held=ctl.get(run.id);
     assert.equal(held.calls,3);
     assert.equal(held.state,'needs_design');
-    assert.match(held.notice,/actor.*调用上限/);
+    assert.match(held.notice,/actor.*智能体上限/);
     assert.equal(held.plans[0].tasks[1].attempts.length,0);
 
     ctl.configureDispatch({roles:{actor:{...actor('siliconflow'),maxCalls:2}}});

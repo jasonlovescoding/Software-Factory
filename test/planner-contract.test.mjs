@@ -11,7 +11,7 @@ const cases=[
   [{tasks:[],plan:'Private report'},/空数组/,{type:'array',length:0}],
   [{tasks:Array(9).fill(item),plan:'Private report'},/有 9 项/,{type:'array',length:9}],
   [{tasks:[{...item,id:'audit'}],plan:'Private report'},/保留给 Audit/,{type:'array',length:1}],
-  [{tasks:[{...item,instruction:'x'.repeat(4001)}],plan:'Private report'},/工单.*超长/,{type:'array',length:1}],
+  [{tasks:[{...item,instruction:'x'.repeat(4001)}],plan:'Private report'},/执行要求.*超长/,{type:'array',length:1}],
 ];
 test('planner validation keeps versioned structure without including model contents',async()=>{
   for (const [reply,message,structure] of cases) {

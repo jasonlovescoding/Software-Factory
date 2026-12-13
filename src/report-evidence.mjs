@@ -57,3 +57,20 @@ export function reviewReferences(task) {
   const actor=task.attempts.findLast(item=>item.phase==='actor' && item.status==='finished');
   return [...(last?.references ?? []),...(actor?.references ?? [])];
 }
+
+export function registerReportEvidence(profile,repo) {
+  if(!profile || !repo || !/^[a-f0-9]{40}$/.test(profile.revision) ||
+      git(repo,['rev-parse','--verify',profile.revision+'^{commit}']).toString('utf8').trim()!==profile.revision ||
+      !Array.isArray(profile.items) || !profile.items.length || profile.items.length>24) {
+    throw new Error('报告证据清单需要完整 Git 提交和 1–24 项文本摘录');
+  }
+  const ids=new Set();
+  const items=profile.items.map(item=>{
+    if(typeof item?.id!=='string' || !/^[a-z0-9][a-z0-9-]{0,59}$/.test(item.id) || ids.has(item.id)) throw new Error('报告证据 ID 无效或重复');
+    ids.add(item.id);
+    const [ref]=registerReferences([item],{repo,revision:profile.revision,source:'registered-report-input'});
+    if(ref.kind!=='text') throw new Error('报告输入只支持文本摘录');
+    return {id:item.id,...ref};
+  });
+  return {revision:profile.revision,items};
+}

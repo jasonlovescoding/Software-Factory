@@ -1,3 +1,5 @@
+import { modelPricing } from './model-pricing.mjs';
+import { createDesktopAgentTools } from './desktop-agent-tools.mjs';
 import { createRequire } from 'node:module';
 import { createFeatureLifecycle } from './feature-lifecycle.mjs';
 import { createLocalRegression } from './local-regression.mjs';
@@ -7,7 +9,7 @@ import { createCandidateExecutor } from './candidate-execution.mjs';
 import { candidateWorkspace } from './candidate.mjs';
 import catalog from '../config/models.json' with { type: 'json' };
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openController, modelTickets } from './controller.mjs';
@@ -33,7 +35,24 @@ async function readJson(req) {
   return data;
 }
 
-export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false }={}) {
+export function readDesignerTitles(path) {
+  const titles=new Map();
+  if (!path) return titles;
+  try {
+    if (statSync(path).size>8*1024*1024) return titles;
+    for(const line of readFileSync(path,'utf8').split(/\r?\n/)) {
+      let entry;
+      try { entry=JSON.parse(line); } catch { continue; }
+      const title=typeof entry?.thread_name==='string' ? entry.thread_name.trim() : '';
+      if (typeof entry?.id!=='string' || !title || title.length>180) continue;
+      const at=String(entry.updated_at ?? '');
+      if (!titles.has(entry.id) || titles.get(entry.id).at<=at) titles.set(entry.id,{title,at});
+    }
+  } catch { return new Map(); }
+  return new Map([...titles].map(([id,entry])=>[id,entry.title]));
+}
+
+export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false, desktopAgentTools, designerSender, designerBridgePreview }={}) {
   return createServer(async (req, res) => {
     const host = '127.0.0.1:' + req.socket.localPort;
     res.setHeader('Cache-Control', 'no-store');
@@ -45,12 +64,18 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== 'http://' + host)) {
       return json({ error: '仅允许本机操作台访问' }, 403);
     }
+    if (req.method==='POST' && req.url==='/api/agent-tools' && desktopAgentTools) {
+      if (!desktopAgentTools.authorized(req.headers.authorization)) return json({error:'智能体工具未授权'},403);
+      try {return json(await desktopAgentTools.invoke(await readJson(req)));}
+      catch(error) {return json({error:error.message},400);}
+    }
     if (req.method === 'GET') {
       const asset = assets.get(req.url.split('?')[0]);
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
       if (req.url==='/src/task-artifacts.mjs') return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(readFileSync(new URL('./task-artifacts.mjs',import.meta.url)));
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),designerBridgePreview,build:ctl.buildStatus?.()});
+      if (req.url === '/api/model-pricing') return json(await modelPricing());
       if (req.url === '/api/runs') return json(ctl.list());
       if (req.url === '/api/catalog') return json(ctl.modelCatalog?.() ?? {...catalog,tickets:modelTickets});
       if (req.url === '/api/ladder') return json(ctl.ladder());
@@ -84,6 +109,14 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         } catch { return json({ error: '产物不存在' }, 404); }
       }
     }
+    if (req.method==='POST' && req.url==='/api/designer-delegate' && designerSender) {
+      try {
+        const body=await readJson(req);
+        if(readOnly && (!designerBridgePreview || ctl.get(body.id).designerThreadId!==designerBridgePreview)) throw new Error('只读实例仅允许向专用测试会话交接');
+        return json(await ctl.delegateInbox(body,designerSender));
+      }
+      catch(error) { return json({error:error.message},409); }
+    }
     if(readOnly && !(feedbackDemo && req.method==='POST' && req.url==='/api/task-feedback')) {
       return json({error:'此工厂示例为只读快照'},req.method==='GET'?404:405);
     }
@@ -99,6 +132,9 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       })],
       ['/api/model-catalog-refresh', async body => ctl.updateModelCatalog(body.provider,await runners.discoverModels(body.provider))],
       ['/api/probe', body => runners.probe(body.id, body.model)],
+      ['/api/designer-amendment-authorize', body => ctl.authorizeDesignerAmendment(body.id)],
+      ['/api/designer-amendment', body => ctl.submitDesignerAmendment(body.id,body)],
+      ['/api/designer-bind', body => ctl.bindDesigner(body.id,body.threadId)],
       ['/api/archive', body => ctl.archive(body.id, body.archived)],
       ['/api/candidate', body => ctl.registerCandidate(body.id, body.planRev, body.revision, body.evidence)],
       ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note, body.revision)],
@@ -106,6 +142,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       ['/api/prepare-merge', body => ctl.prepareMerge(body.id)],
       ['/api/defer-merge', body => ctl.deferMerge(body.id)],
       ['/api/resume', body => ctl.resume(body.id)],
+      ['/api/retry-task', body => ctl.retryTask(body)],
       ['/api/run-dispatch', body => ctl.applyDispatch(body.id, body, runners.list())],
       ['/api/dispatch', body => ctl.configureDispatch(body)],
       ['/api/connections', body => runners.configure(body.id, body)],
@@ -143,9 +180,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const lifecycle=main ? createFeatureLifecycle({feature:workspace,main,root:resolve(dirname(db),'feature-artifacts'),
     browserEvidence:browserVerifier ? resolve(dirname(db),'browser-evidence') : undefined,regression}) : undefined;
   const skillManifest=process.env.FACTORY_PROJECT_SKILLS;
+  const reportEvidence=process.env.FACTORY_REPORT_EVIDENCE_PROFILE;
+  if(reportEvidence && !workspace) throw new Error('报告证据清单需要指定 Git 工作区');
   const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,browserVerifier,lifecycle,
-    loadSkills:skillManifest ? ()=>loadProjectSkills(skillManifest) : undefined,applyStartupDefaults:true});
-  const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
+    loadReportEvidence:reportEvidence ? ()=>JSON.parse(readFileSync(reportEvidence,'utf8').replace(/^\uFEFF/,'')) : undefined,
+    loadSkills:skillManifest ? ()=>loadProjectSkills(skillManifest) : undefined,applyStartupDefaults:true,designerTitles:readDesignerTitles(process.env.FACTORY_DESIGNER_THREAD_INDEX)});
+  ctl.syncDesignerNames();
+  const desktopKeyPath=process.env.FACTORY_DESKTOP_AGENT_KEY_FILE;
+  const desktopAgentTools=desktopKeyPath ? createDesktopAgentTools({
+    secret:readFileSync(desktopKeyPath,'utf8').trim(),runners,tickets:()=>ctl.modelCatalog().tickets,
+  }) : undefined;
+  const bridge=process.env.FACTORY_DESIGNER_BRIDGE;
+  const bridgeToken=process.env.FACTORY_DESIGNER_BRIDGE_TOKEN;
+  const bridgeUrl=bridge ? new URL(bridge) : null;
+  if(bridgeUrl && (bridgeUrl.protocol!=='http:' || bridgeUrl.hostname!=='127.0.0.1' || !bridgeToken)) {
+    throw new Error('Designer 桥接需要本机 HTTP 地址和访问令牌');
+  }
+  const designerSender=bridgeUrl ? async payload=>{
+    const response=await fetch(bridgeUrl,{method:'POST',headers:{'Authorization':'Bearer '+bridgeToken,'Content-Type':'application/json'},
+      body:JSON.stringify(payload),signal:AbortSignal.timeout(45_000),redirect:'error'});
+    if(!response.ok) throw new Error('桌面消息桥接返回 HTTP '+response.status);
+    return response.json();
+  } : undefined;
+  void modelPricing();
+  setInterval(()=>void modelPricing(),21_600_000).unref();
+  const server = serveFactory(ctl, runners, {desktopAgentTools,designerSender,candidateEnabled: Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(port, '127.0.0.1', () => {
     console.log('Software Factory  http://127.0.0.1:' + server.address().port);
     setInterval(() => {

@@ -6,9 +6,32 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { candidateHandoffReceipt } from '../src/candidate.mjs';
 import { openController } from '../src/controller.mjs';
-import { createRunners } from '../src/runners.mjs';
+import { createRunners, glmFlashOptions } from '../src/runners.mjs';
 
 const revision='a'.repeat(40), priorRevision='b'.repeat(40);
+
+test('bounded GLM Flash tuning and carrier trace do not change DeepSeek requests',async()=>{
+  const seen=[];
+  const glmFlash=glmFlashOptions({FACTORY_GLM_FLASH_TIMEOUT_MS:'180000',FACTORY_GLM_FLASH_MAX_TOKENS:'1400',
+    FACTORY_GLM_FLASH_ENABLE_THINKING:'false'});
+  assert.throws(()=>glmFlashOptions({FACTORY_GLM_FLASH_TIMEOUT_MS:'999999'}),/between/);
+  const runners=createRunners({glmFlash,fetcher:async(_url,request)=>{
+    seen.push(JSON.parse(request.body));
+    return Response.json({choices:[{finish_reason:'stop',message:{content:'{"report":"ok"}'}}]},
+      {headers:{'x-siliconcloud-trace-id':'fixture-123'}});
+  }});
+  for(const id of ['siliconflow','deepseek']) runners.configure(id,{key:'fixture'});
+  const glm=await runners.run('actor',{},'siliconflow');
+  const ds=await runners.run('actor',{},'deepseek');
+  assert.equal(glm.request.timeoutMs,180000);
+  assert.equal(glm.request.traceId,'fixture-123');
+  assert.equal(typeof glm.request.headersMs,'number');
+  assert.equal(seen[0].enable_thinking,false);
+  assert.equal(seen[0].max_tokens,1400);
+  assert.equal(seen[1].max_tokens,2300);
+  assert.equal(ds.request.timeoutMs,90000);
+  assert.deepEqual(seen[1].thinking,{type:'disabled'});
+});
 const task={
   id:'shared-runtime',revision,state:'submitted',deps:[],report:'Reported validation',attempts:[
     {id:'old',phase:'actor',provider:'operator',status:'finished',revision:priorRevision},
@@ -92,4 +115,78 @@ test('HTTP failures retain distinct cause, observed status, latency and availabl
   assert.equal(answer.request.transport,'http');
   assert.ok(answer.request.promptBytes>0 && answer.request.outputChars>0);
   assert.equal(answer.usage.total_tokens,21);
+});
+
+test('GLM streaming records reasoning first frame and later body, and requires DONE and valid JSON',async()=>{
+  let mode='complete';
+  const event=value=>'data: '+JSON.stringify(value)+'\r\n\r\n';
+  const runner=createRunners({glmFlash:{stream:true},fetcher:async(_url,request)=>{
+    assert.equal(JSON.parse(request.body).stream,true);
+    const response=event({choices:[{index:0,delta:{reasoning_content:'internal only'}}]}) +
+      event({choices:[{index:0,delta:{content:mode==='bad-json'?'{"report":':'{"report":"洛阳"}'}}]}) +
+      event({choices:[{index:0,delta:{},finish_reason:'stop'}]}) +
+      event({choices:[],usage:{total_tokens:25}}) +
+      (mode==='cut'?'':'data: [DONE]\r\n\r\n');
+    const bytes=Buffer.from(response);
+    return new Response(new ReadableStream({start(controller){
+      for(let index=0;index<bytes.length;index+=3) controller.enqueue(bytes.subarray(index,index+3));
+      controller.close();
+    }}),{headers:{'content-type':'text/event-stream'}});
+  }});
+  runner.configure('siliconflow',{key:'fixture'});
+  const answer=await runner.run('actor',{},'siliconflow');
+  assert.equal(answer.report,'洛阳');
+  assert.equal(answer.usage.total_tokens,25);
+  assert.ok(answer.request.firstContentMs>=answer.request.firstFrameMs);
+  assert.doesNotMatch(JSON.stringify(answer),/internal only/);
+  mode='cut';
+  await assert.rejects(runner.run('actor',{},'siliconflow'),error=>error.diagnostic.code==='http-stream-incomplete');
+  mode='bad-json';
+  await assert.rejects(runner.run('actor',{},'siliconflow'),error=>error.diagnostic.code==='http-invalid-output');
+});
+
+test('GLM keeps the total SSE envelope bounded independently of final JSON',async()=>{
+  let repeats=2300;
+  const filler='data: '+JSON.stringify({choices:[{index:0,delta:{reasoning_content:'x'.repeat(960)}}]})+'\n\n';
+  const finish='data: '+JSON.stringify({choices:[{index:0,delta:{content:'{"report":"Done"}'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n';
+  const runner=createRunners({glmFlash:{stream:true},fetcher:async()=>new Response(filler.repeat(repeats)+finish,
+    {headers:{'content-type':'text/event-stream'}})});
+  runner.configure('siliconflow',{key:'fixture'});
+  assert.ok(Buffer.byteLength(filler.repeat(repeats))>2*1024*1024);
+  assert.equal((await runner.run('actor',{},'siliconflow')).report,'Done');
+  repeats=13000;
+  await assert.rejects(runner.run('actor',{},'siliconflow'),error=>error.diagnostic.code==='http-stream-incomplete');
+});
+
+test('an Actor timeout parks just that node; an independent task finishes and dependent tasks wait',async()=>{
+  let timedOut=false;
+  const runner=Object.assign(async(phase,context)=>{
+    if(phase==='planner') return {plan:'DAG',tasks:[
+      {id:'catalog',title:'Catalog',instruction:'Inspect',criteria:'Exact'},
+      {id:'independent',title:'Independent',instruction:'Inspect',criteria:'Exact'},
+      {id:'consumer',title:'Consumer',instruction:'Inspect',criteria:'Exact',deps:['catalog']},
+    ]};
+    if(phase==='critic') return {accepted:true,reason:'Verified'};
+    if(context.task.id==='catalog' && !timedOut) {
+      timedOut=true;
+      throw Object.assign(Error('Request timed out'),{diagnostic:{code:'http-timeout'},request:{model:'zai-org/GLM-5.3-Flash'}});
+    }
+    return {report:'Result: '+context.task.id};
+  },{available:()=>true});
+  const ctl=openController(':memory:',runner,{concurrency:1});
+  try {
+    ctl.configureDispatch({roles:{actor:{provider:'siliconflow'}}});
+    const {id}=ctl.submit({title:'Park timeout',design:'Allow independent work',mode:'live'});
+    await ctl.drain();
+    const run=ctl.get(id);
+    const [catalog,independent,consumer]=run.plans[0].tasks;
+    assert.equal(run.state,'executing');
+    assert.equal(catalog.state,'transport_wait');
+    assert.equal(catalog.attempts.length,1);
+    assert.equal(independent.state,'accepted');
+    assert.equal(consumer.attempts.length,0);
+    ctl.retryTask({id,planRev:1,taskId:catalog.id,attemptId:catalog.attempts[0].id});
+    await ctl.drain();
+    assert.equal(ctl.get(id).state,'audit');
+  } finally {ctl.close();}
 });

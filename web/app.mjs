@@ -1,10 +1,10 @@
-import { countRequests, modelRequests, summarizeUsage, observedColumns, budgetStatus } from './usage.mjs';
-import { feedbackActions, taskDeliveries } from '../src/task-artifacts.mjs';
+import { countRequests, countAgents, roleAttemptsForRevision, taskAttemptsForPlan, modelRequests, summarizeUsage, observedColumns, budgetStatus, plannerAttemptsForPlan, formatEstimatedCost, formatRecordedCost, setUsagePricing, pricingSources, usdCnyReference } from './usage.mjs';
+import { feedbackActions, taskDeliveries, failureReport, effectiveTaskState, unmetTaskDependencies, taskDisplayState, taskNeedsHuman, canGiveTaskFeedback, fillLegacyTaskNumbers } from '../src/task-artifacts.mjs';
 const $ = id => document.getElementById(id);
 const states = {
   planning:'规划中', executing:'执行中', waiting:'等待恢复', needs_design:'待重新设计', audit:'待人工验收', steering_pending:'反馈待交接',
-  awaiting_candidate:'待登记候选', merge_queued:'合入排队', merge_deferred:'已退出合入队列', integration_conflict:'集成返工', merge_blocked:'合入受阻', awaiting_merge:'待确认合入', closing:'收尾待完成', done:'已完成', superseded:'已替换', ready:'就绪', blocked:'等待依赖', acting:'执行中',
-  submitted:'待审查', reviewing:'审查中', accepted:'已通过', failed:'任务失败',
+  awaiting_candidate:'待登记候选', merge_queued:'合入排队', merge_deferred:'已退出合入队列', integration_conflict:'集成返工', merge_blocked:'合入受阻', awaiting_merge:'待确认合入', closing:'收尾待完成', done:'已完成', superseded:'已替换', ready:'待 Actor 派工', blocked:'等待依赖', acting:'Actor 执行中',
+  submitted:'待 Critic 派工', reviewing:'Critic 评审中', accepted:'已通过', failed:'失败待重排', transport_wait:'请求待重试', build_wait:'等待构建环境',
 };
 let catalog, ticketOrder = [], ladderDraft = [];
 const health = new Map();
@@ -29,13 +29,14 @@ let listIndex = 0, candidateEnabled = false;
 let runtime = {}, runtimeRequest;
 let runs = [], connections = [], selected, previousId, viewedRev, fingerprint = '', requestVersion = 0;
 const selectedRun = () => runs.find(item => item.id === selected);
-let featurePane='progress';
+const designerName = run => run.designerName ?? run.title;
+let featurePane='progress', viewAll='';
 let initialTaskLink=new URLSearchParams(globalThis.location?.search);
 const roleLabels={planner:'Planner',actor:'Actor',critic:'Critic'};
 const dispatchRev=run=>run.dispatchRev ?? 1;
 function runState(run) {
   if (candidateHandoff(run,runtime)) return '等待候选交接';
-  if (run.dispatchHold && run.state==='needs_design') return '调用上限暂停';
+  if (run.dispatchHold && run.state==='needs_design') return '智能体上限暂停';
   return states[run.state] ?? run.state;
 }
 const ticketLabel=(dispatch,id)=>dispatch.ticketOrder?.find(ticket=>ticket.id===id)?.label ?? id;
@@ -44,8 +45,8 @@ function dispatchSummary(dispatch) {
     const role=dispatch.policy?.roles[phase];
     if (!role) return label+' · '+(dispatch.routes?.[phase] ?? '—');
     const model=ticketLabel(dispatch,role.ticket) || [role.model || role.provider,role.effort].filter(Boolean).join(' · ');
-    return label+' · '+model+(role.ceiling ? '，最高 '+ticketLabel(dispatch,role.ceiling) : '')+'，调用上限 '+role.maxCalls;
-  }).concat('总调用 '+dispatch.maxCalls+' · 单任务调用 '+(dispatch.policy?.taskCalls ?? '—')+' · 单任务返工 '+dispatch.maxRedoes).join('\n');
+    return label+' · '+model+(role.ceiling ? '，最高 '+ticketLabel(dispatch,role.ceiling) : '')+'，智能体上限 '+role.maxCalls+(role.protection?.costMicros?'，单次费用上限 '+dollarsMicros(role.protection.costMicros):'');
+  }).concat('每节点 Actor 返工上限 '+dispatch.maxRedoes).join('\n');
 }
 
 function add(parent, tag, value, className) {
@@ -68,8 +69,11 @@ function detail(parent, title, content) {
   return group;
 }
 function documentArtifact(parent, filename, content, path) {
-  const group = detail(parent, filename, content);
-  add(group, 'a', '下载 ' + filename).href = '/api/artifact/' + path;
+  const group=add(parent,'details','','document-artifact');
+  add(group,'summary',filename);
+  const url='/api/artifact/'+path;
+  reportText(add(group,'div','','rendered-markdown'),content,url);
+  add(group,'a','下载 '+filename).href=url;
   return group;
 }
 async function api(path, input) {
@@ -89,13 +93,14 @@ async function refresh(force = false) {
   runtimeRequest ??= api('runtime').catch(()=>({}));
   const [data,instance,policy]=await Promise.all([api('runs'),runtimeRequest,api('dispatch').catch(()=>null)]);
   runtime=instance;
+  refreshPricing();
   if (request !== requestVersion) return;
   $('health').textContent = runtime.feedbackDemo ? '洛阳案例 · 反馈演示' : runtime.readOnly ? '只读快照' : 'Controller 在线';
   taskTokenBudget=policy?.taskTokenBudget ?? taskTokenBudget;
   const next = JSON.stringify([data,taskTokenBudget,Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
   if (!force && next === fingerprint) return;
   fingerprint = next;
-  runs = data;
+  runs = data.map(fillLegacyTaskNumbers);
   const linkedRun=initialTaskLink && runs.find(run=>run.id===initialTaskLink.get('run'));
   const linkedTask=linkedRun?.plans.at(-1)?.tasks.find(task=>task.id===initialTaskLink.get('task'));
   if(linkedRun) selected=linkedRun.id;
@@ -119,7 +124,7 @@ export function candidateHandoff(run, runtime, now=Date.now()) {
   const taskId=run.handoff?.taskId ?? legacy?.[1];
   const task=plan?.tasks.find(item=>item.id===taskId);
   if (!task || (run.handoff?.planRev !== undefined && run.handoff.planRev!==plan.rev)) return null;
-  const ready=task.state==='ready' && task.deps.every(id=>plan.tasks.some(item=>item.id===id && item.state==='accepted')) &&
+  const ready=effectiveTaskState(task,plan.tasks)==='ready' &&
     (!run.supervisedActor || Boolean(task.proposal));
   const expired=Boolean(runtime.deadline && now>=runtime.deadline);
   return {task,planRev:plan.rev,owner:run.handoff?.owner || runtime.handoffOwner || (runtime.supervised ? 'Designer' : '候选交付人'),
@@ -132,18 +137,10 @@ const seconds=value=>value==null?'—':(value/1000).toFixed(2)+' 秒';
 const share=(value,total)=>value==null || !total ? '—' : (100*value/total).toFixed(1)+'%';
 
 const telemetryColumns=[
-  {key:'promptChars',label:'输入字符'},
   {key:'durationMs',label:'累计耗时',format:seconds},
-  {key:'turnsStarted',label:'CLI 发起轮次'},
-  {key:'turnsCompleted',label:'CLI 完成轮次'},
-  {key:'turnsFailed',label:'CLI 失败轮次'},
-  {key:'toolItems',label:'CLI 工具事件'},
+  {key:'turnsCompleted',label:'会话轮次'},
 ];
 const telemetryValues=(row,columns)=>columns.map(({key,format=tokenNumber})=>format(row[key]));
-function elapsed(row) {
-  return seconds(row.durationMs)+(row.withDuration<row.calls && row.withDuration>0 ? ' · '+row.withDuration+'/'+row.calls+' 次' : '');
-}
-const elapsedColumns=rows=>observedColumns(rows,[{key:'durationMs',label:'累计耗时',format:seconds}]);
 
 function usageTable(parent, headers) {
   const table=add(add(parent,'div','','usage-scroll'),'table','','registry usage-table');
@@ -153,116 +150,117 @@ function usageTable(parent, headers) {
 }
 
 function taskUsage(panel,task,run) {
-  const rows=modelRequests(task.attempts,run);
-  if (!rows.length) return;
-  const stats=countRequests(rows);
+  const requests=modelRequests(task.attempts,run);
+  if (!requests.length) return;
+  const total=countRequests(requests);
+  const services=Object.entries(Object.groupBy(requests,item=>item.provider))
+    .map(([provider,rows])=>({label:serviceLabels[provider] ?? provider,stats:countRequests(rows)}));
+  const telemetry=observedColumns([total],telemetryColumns);
   add(panel,'h3','任务用量');
-  const text='输入 '+tokenNumber(stats.input)+' · 缓存命中 '+tokenNumber(stats.cached)+' · 输出 '+tokenNumber(stats.output)+
-    ' · 合计 '+tokenNumber(stats.total)+' token · '+stats.withTotal+'/'+stats.calls+' 次有计数';
-  add(panel,'p',text,'muted');
-  const budget=budgetStatus(stats,taskTokenBudget);
-  if (budget) add(panel,'p','观察预算 '+tokenNumber(taskTokenBudget)+' token · '+budget.label,'budget-'+budget.tone);
-  const indicators=observedColumns([stats],telemetryColumns);
-  if(indicators.length) add(panel,'p',indicators.map(({key,label,format=tokenNumber})=>
-    label+' '+(key==='durationMs'?elapsed(stats):format(stats[key]))).join(' · '),'muted');
-  const rowsByProvider=[...new Set(rows.map(row=>row.provider))].map(provider=>({provider,...countRequests(rows.filter(row=>row.provider===provider))}));
-  const durations=elapsedColumns(rowsByProvider);
-  const table=usageTable(panel,['服务商','请求','已知 token','失败',...durations.map(({label})=>label)]);
-  for(const service of rowsByProvider) {
-    const row=add(table,'tr','');
-    for(const value of [serviceLabels[service.provider] ?? service.provider,service.calls,tokenNumber(service.total),service.errored,
-      ...(durations.length?[elapsed(service)]:[])]) add(row,'td',String(value));
+  const body=usageTable(panel,['服务商','请求次数','异常次数','输入 Token','缓存命中','输出 Token','Token 合计','预计费用',...telemetry.map(({label})=>label)]);
+  function writeRow(row,label,stats) {
+    add(row,'th',label).scope='row';
+    const values=[stats.calls,stats.errored,stats.input,stats.cached,stats.output,stats.total].map(tokenNumber);
+    for(const value of [...values,formatEstimatedCost(stats),...telemetryValues(stats,telemetry)]) add(row,'td',value);
   }
+  for(const {label,stats} of services) writeRow(add(body,'tr',''),label,stats);
+  writeRow(add(body.parentElement.createTFoot(),'tr',''),'合计',total);
 }
 
-let taskTokenBudget=0;
-function renderUsageBreakdown(root,run) {
-  const result=summarizeUsage([run]);
-  add(root,'p','已知 '+tokenNumber(result.total.total)+' token · '+result.total.withTotal+'/'+result.total.calls+' 次有计数','usage-rollup');
-  add(root,'h3','各服务商实际分工');
-  add(root,'p','默认派工按各次调用的角色配置计算。实际派工含工单覆盖、返工、子任务与续答。已知默认档 '+result.expectedKnown+'/'+result.total.calls+' 次。','muted');
-  const providerElapsed=elapsedColumns(result.providers);
-  const providers=usageTable(root,['服务商','角色分工','默认调用','实际调用','调用占比','输入','缓存命中','输出','已知 token','Token 占比','有计数','失败',...providerElapsed.map(({label})=>label)]);
-  for(const item of result.providers) {
-    const roles=Object.entries(item.roles).map(([phase,n])=>(roleLabels[phase] ?? phase)+' '+n).join(' · ');
-    const row=add(providers,'tr','');
-    for(const value of [serviceLabels[item.provider] ?? item.provider,roles || '—',item.expected,item.calls,share(item.calls,result.total.calls),
-      tokenNumber(item.input),tokenNumber(item.cached),tokenNumber(item.output),tokenNumber(item.total),share(item.total,result.total.total),item.withTotal+'/'+item.calls,item.errored,...(providerElapsed.length?[elapsed(item)]:[])]){
-      add(row,'td',String(value));
+let taskTokenBudget=0, pricingRefresh, pricingSnapshot;
+function refreshPricing() {
+  if(pricingRefresh && Date.now()-pricingRefresh<21_600_000) return;
+  pricingRefresh=Date.now();
+  api('model-pricing').then(value=>{
+    pricingSnapshot=value;
+    setUsagePricing(Object.fromEntries(Object.entries(value.providers).map(([provider,row])=>[provider,row.models])));
+    if(selectedRun()) render();
+  }).catch(()=>{});
+}
+function renderUsageSummaries(parent,scopes,{run,plan}={}) {
+  const result=summarizeUsage(scopes);
+  const telemetry=observedColumns([result.total],telemetryColumns);
+  const columns=['Token 合计','预计费用','请求次数','异常次数','输入','缓存命中','输出','请求占比',...telemetry.map(({label})=>label)];
+  const cells=(row,item)=>{
+    const values=[tokenNumber(item.total),formatEstimatedCost(item),...[item.calls,item.errored,item.input,item.cached,item.output].map(tokenNumber)];
+    for(const [index,value] of [...values,share(item.calls,result.total.calls),...telemetryValues(item,telemetry)].entries()) {
+      const cell=add(row,'td',value);
+      if(index===1) cell.title='派工价格快照估算：'+formatRecordedCost(item);
     }
-  }
-  add(root,'h3','按角色与实际模型');
-  const telemetry=observedColumns(result.roleModels,telemetryColumns);
-  const hasEffort=result.roleModels.some(item=>Boolean(item.effort));
-  const models=usageTable(root,['角色','服务商','模型',...(hasEffort?['推理强度']:[]),'请求','失败','已知 token',...telemetry.map(({label})=>label)]);
-  const groupPhases=[...Object.keys(roleLabels),...result.roles.map(item=>item.phase).filter(phase=>!Object.hasOwn(roleLabels,phase))];
-  const statsCells=(row,item)=>{
-    for (const value of [item.calls,item.errored,tokenNumber(item.total),...telemetryValues(item,telemetry)]) add(row,'td',String(value));
   };
-  for (const phase of groupPhases) {
-    const total=result.roles.find(item=>item.phase===phase);
-    if (!total) continue;
-    const group=add(models,'tr','','usage-role-total');
-    const label=add(group,'th',(roleLabels[phase] ?? phase)+' 小计');
-    label.scope='row';
-    label.colSpan=hasEffort?4:3;
-    statsCells(group,total);
-    for (const item of result.roleModels.filter(item=>item.phase===phase)) {
-      const row=add(models,'tr','','usage-role-model');
-      add(row,'td','');
-      add(row,'td',serviceLabels[item.provider] ?? item.provider);
-      add(row,'td',item.model ?? '未记录');
-      if (hasEffort) add(row,'td',item.effort ?? '—');
-      statsCells(row,item);
+  const top=add(parent,'div','','usage-summary-top'+(plan && run?' has-planner':''));
+  if (plan && run) {
+    const planner=add(top,'section','','panel usage-summary planner-usage planner-inline');
+    add(planner,'h2','任务流水线 · Planner');
+    swarmUsage(planner,plannerAttemptsForPlan(run,plan),'planner',run,
+      {used:run.plans.indexOf(plan),limit:run.policy?.plannerRevisions ?? 1},'',false,plan);
+  }
+  const services=add(top,'section','','panel usage-summary provider-usage-summary');
+  add(services,'h2','按服务商统计');
+  const providers=usageTable(services,['服务商',...columns,'Token 占比']);
+  for(const item of result.providers) {
+    const row=add(providers,'tr','');
+    add(row,'td',serviceLabels[item.provider] ?? item.provider);
+    cells(row,item);
+    add(row,'td',share(item.total,result.total.total));
+  }
+  const estimateNote=add(services,'p','按现行牌价估算。峰谷或阶梯价以区间表示，人民币和美元分别显示。','muted cost-sources');
+  for(const [provider,url] of Object.entries(pricingSources)) {
+    const current=pricingSnapshot?.providers?.[provider]?.source==='live';
+    const link=add(estimateNote,'a',(serviceLabels[provider] ?? provider)+(current?'牌价':'牌价（快照）'));
+    link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+  }
+  if(!result.total.calls) add(services,'p','当前范围暂无模型请求。','muted');
+  const roles=add(parent,'section','','panel usage-summary');
+  roles.classList.add('role-usage-summary');
+  add(roles,'h2','按角色统计');
+  const models=usageTable(roles,['角色与模型',...columns]);
+  for(const phase of Object.keys(roleLabels)) {
+    const item=result.roles.find(row=>row.phase===phase);
+    const row=add(models,'tr','','usage-role-total');
+    add(row,'th',roleLabels[phase]);
+    if(item) cells(row,item);
+    else for(const _ of columns) add(row,'td','—');
+    for(const model of result.roleModels.filter(row=>row.phase===phase)) {
+      const line=add(models,'tr','','usage-role-model');
+      add(line,'td',model.model ?? serviceLabels[model.provider] ?? '未知模型');
+      cells(line,model);
     }
   }
+  return result;
+}
+
+function renderTaskRanking(root,tasks) {
   add(root,'h3','任务用量排行');
-  add(root,'p','按已知 token 降序排列。倍数以记录完整的任务中位数为基准，优先用同计划；样本不足时用当前统计范围。≥ 表示仍有调用缺计数。','muted');
-  const taskTelemetry=observedColumns(result.tasks,telemetryColumns.filter(({key})=>['durationMs','turnsCompleted'].includes(key)));
+  const taskTelemetry=observedColumns(tasks,telemetryColumns);
   if (taskTokenBudget) {
-    const reached=result.tasks.filter(task=>budgetStatus(task,taskTokenBudget).tone==='attention').length;
-    add(root,'p','观察预算 '+tokenNumber(taskTokenBudget)+' token / 工单 · '+reached+' 张已触线 · 不暂停派工','usage-budget');
+    const reached=tasks.filter(task=>budgetStatus(task,taskTokenBudget).tone==='attention').length;
+    add(root,'p','观察预算 '+tokenNumber(taskTokenBudget)+' token / 任务 · '+reached+' 张已触线 · 不暂停派工','usage-budget');
   }
-  const tasks=usageTable(root,['任务','Feature / 版本','调用','已知 token','有计数','较中位数',...taskTelemetry.map(({label})=>label),...(taskTokenBudget?['预算观察']:[])]);
-  for(const item of result.tasks){
-    const row=add(tasks,'tr','');
-    action(add(row,'td',''),item.task.title,()=>showTask(item.task,item.run));
-    add(row,'td',item.run.title+' · 设计 '+item.run.designRev+' / 计划 '+item.plan.rev);
-    const ratio=item.median && item.total!==null ? (item.withTotal===item.calls?'':'≥ ')+(item.total/item.median).toFixed(1)+'×'+(item.reference==='scope'?' · 范围':'') : '—';
-    for(const value of [item.calls,tokenNumber(item.total),item.withTotal+'/'+item.calls,ratio,...taskTelemetry.map(({key})=>key==='durationMs'?elapsed(item):tokenNumber(item[key]))]) add(row,'td',String(value));
+  const table=usageTable(root,['任务','请求次数','Token 合计','预计费用',...taskTelemetry.map(({label})=>label),...(taskTokenBudget?['预算观察']:[])]);
+  for(const item of tasks){
+    const row=add(table,'tr','');
+    action(add(row,'td',''),(item.task.number?'T-'+item.task.number+' · ':'')+item.task.title,()=>{const run=runs.find(run=>run.id===item.run.id) ?? item.run;showTask(run.plans.find(plan=>plan.rev===item.plan.rev).tasks.find(task=>task.id===item.task.id),run);});
+    for(const value of [item.calls,tokenNumber(item.total),formatEstimatedCost(item),...telemetryValues(item,taskTelemetry)]) add(row,'td',String(value));
     const budget=budgetStatus(item,taskTokenBudget);
     if (budget) add(row,'td',budget.label,'budget-'+budget.tone);
   }
-  if (!result.total.calls) add(root,'p','当前范围暂无模型调用。','muted');
-  const notes=['缓存命中包含在输入中。'];
-  if (result.total.calls && !result.total.withDuration) notes.push('该范围的历史记录未采集单次耗时。');
-  if (result.total.withDuration) notes.push('累计耗时按请求相加，含并行请求；'+result.total.withDuration+'/'+result.total.calls+' 次记录了耗时。');
-  if (telemetry.some(({key})=>key.startsWith('turns') || key==='toolItems')) notes.push('CLI 轮次来自 CLI 对话事件，工具事件另计。');
-  add(root,'p',notes.join(''),'muted usage-footnote');
 }
 
 function taskModels(panel, task, run) {
   if (run.mode!=='live') return;
   const section=add(panel,'section','','task-routing');
   add(section,'h3','任务模型');
-  for (const [phase,label] of [['actor','Actor'],['critic','Critic']]) {
+  const ticketName=id=>run.ticketOrder?.find(ticket=>ticket.id===id)?.label ?? id;
+  for (const phase of ['actor','critic']) {
     const row=add(section,'div','','task-route');
-    add(row,'strong',label);
+    add(row,'strong',roleLabels[phase]);
     const role=run.policy?.roles[phase];
-    const ticketName=id=>run.ticketOrder?.find(ticket=>ticket.id===id)?.label ?? id;
-    const fallback=ticketName(role?.ticket) || [role?.model || role?.provider || run.routes?.[phase],role?.effort].filter(Boolean).join(' · ') || '—';
-    const override=task.routing?.[phase];
-    const attempts=task.attempts.filter(attempt=>attempt.phase===phase);
-    const actual=attempts.at(-1);
-    const changed=override?.ticket && override.ticket!==role?.ticket;
-    add(row,'span',changed ? '工单覆盖 · '+ticketName(override.ticket) : (dispatchRev(run)>1?'本 Feature 默认 · ':'全局默认 · ')+fallback);
-    if (changed) add(row,'p',override.reason,'muted');
-    const escalation=task.escalations?.[phase];
-    if (escalation) add(row,'p','失败后提档 · '+ticketName(escalation.from)+' → '+ticketName(escalation.to)+' · '+escalation.reason,'muted');
-    if (actual) {
-      const model=ticketName(actual.ticket) || [actual.model || actual.provider,actual.effort].filter(Boolean).join(' · ');
-      add(row,'p','最近派工 · '+model+' · 调度 rev '+(actual.dispatchRev ?? 1)+(actual.routingReason?.startsWith('工单覆盖未采用') ? ' · '+actual.routingReason : ''),'muted');
-    }
+    const actual=task.attempts.findLast(attempt=>attempt.phase===phase && attempt.provider!=='operator');
+    const configured=task.routing?.[phase]?.ticket ?? role?.ticket;
+    const model=actual ? (ticketName(actual.ticket) || [actual.model || actual.provider,actual.effort].filter(Boolean).join(' · ')) :
+      (ticketName(configured) || [role?.model || role?.provider || run.routes?.[phase],role?.effort].filter(Boolean).join(' · '));
+    add(row,'span',model || '—',actual ? '' : 'muted').title=actual ? '最近实际派工' : '配置模型，尚未派工';
   }
 }
 
@@ -273,7 +271,12 @@ function requestLabel(request, label='请求') {
       '会话 '+request.sessions+' · 完成轮次 '+request.turnsCompleted+' · 失败轮次 '+request.turnsFailed,
       Number.isInteger(request.turnsStarted)?'发起轮次 '+request.turnsStarted:'',
       '工具事件 '+Object.entries(request.toolItems).filter(([,n])=>n>0).map(([kind,n])=>kind+' '+n).join('、')]
-    : [Number.isInteger(request.status)?'HTTP '+request.status:'未收到 HTTP 状态',request.finishReason];
+    : [Number.isInteger(request.status)?'HTTP '+request.status:'未收到 HTTP 状态',request.finishReason,
+      Number.isInteger(request.headersMs)?'等响应头 '+seconds(request.headersMs):'',
+      Number.isInteger(request.firstFrameMs)?'首帧 '+seconds(request.firstFrameMs):'',
+      Number.isInteger(request.firstContentMs)?'首段正文 '+seconds(request.firstContentMs):'',
+      Number.isInteger(request.timeoutMs)?'超时上限 '+seconds(request.timeoutMs):'',
+      request.traceId ? 'Trace '+request.traceId : ''];
   return [label,...result,seconds(request.durationMs),
     Number.isInteger(request.promptChars)?'输入 '+tokenNumber(request.promptChars)+' 字符 / '+tokenNumber(request.promptBytes)+' 字节':'',
     Number.isInteger(request.outputChars)?'输出 '+tokenNumber(request.outputChars)+' 字符':''].filter(Boolean).join(' · ');
@@ -290,19 +293,72 @@ function openArtifact(parent,label,url) {
   } catch {}
 }
 
-function reportText(parent,markdown) {
-  for(const line of markdown.split(/\r?\n/)) {
-    if(!line.trim()) continue;
-    const heading=/^#{1,6}\s+(.+)$/.exec(line);
-    if(heading) add(parent,'h4',heading[1]);
-    else if(/^[-*] /.test(line)) add(parent,'p','• '+line.slice(2));
-    else add(parent,'p',line);
+function reportText(parent,markdown,base) {
+  const inline=(element,text)=>{
+    const pattern=/`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
+    let last=0;
+    for(const match of text.matchAll(pattern)) {
+      element.append(text.slice(last,match.index));
+      if (match[1]) add(element,'code',match[1]);
+      else if (match[2]) add(element,'strong',match[2]);
+      else {
+        try {
+          const url=new URL(match[4],base ? new URL(base,location.origin) : location.href);
+          if (!['http:','https:'].includes(url.protocol)) throw new Error();
+          const link=add(element,'a',match[3]);link.href=url.href;
+          if(url.origin!==location.origin) {link.target='_blank';link.rel='noopener noreferrer';}
+        } catch {element.append(match[3]);}
+      }
+      last=match.index+match[0].length;
+    }
+    element.append(text.slice(last));
+  };
+  let block, code, paragraph=[];
+  const flush=()=>{if(paragraph.length) inline(add(parent,'p',''),paragraph.join(' '));paragraph=[];};
+  const lines=String(markdown ?? '').split(/\r?\n/);
+  const tableCells=line=>line.trim().replace(/^\||\|$/g,'').split('|').map(cell=>cell.trim());
+  for(let index=0;index<lines.length;index++) {
+    const line=lines[index];
+    if(/^\s*```/.test(line)) {
+      flush();block=undefined;
+      if(code) code=undefined;
+      else code=add(add(parent,'pre',''),'code','');
+      continue;
+    }
+    if(code) {code.append(line+'\n');continue;}
+    if(!line.trim()){flush();block=undefined;continue;}
+    const separator=lines[index+1];
+    if(line.includes('|') && separator?.includes('|') && tableCells(separator).every(cell=>/^:?-{3,}:?$/.test(cell))) {
+      flush();block=undefined;
+      const headings=tableCells(line);
+      const table=usageTable(parent,headings);
+      index++;
+      while(lines[index+1]?.includes('|') && tableCells(lines[index+1]).length===headings.length) {
+        const row=add(table,'tr','');
+        for(const cell of tableCells(lines[++index])) inline(add(row,'td',''),cell);
+      }
+      continue;
+    }
+    const heading=/^(#{1,6})\s+(.+)$/.exec(line);
+    const list=/^\s*([-*]|[0-9]+\.)\s+(.+)$/.exec(line);
+    if(heading) {
+      flush();block=undefined;
+      inline(add(parent,'h'+Math.min(heading[1].length+2,6),''),heading[2]);
+    } else if(list) {
+      flush();
+      const type=/^[0-9]/.test(list[1])?'ol':'ul';
+      if(block?.localName!==type) block=add(parent,type,'');
+      inline(add(block,'li',''),list[2]);
+    } else if(/^>\s?/.test(line)) {
+      flush();block=undefined;inline(add(parent,'blockquote',''),line.replace(/^>\s?/,''));
+    } else {block=undefined;paragraph.push(line.trim());}
   }
+  flush();
 }
 
 const feedbackDescriptions={
   comment:'不打断当前工作。评语随下一份交付交给 Critic。',
-  modification:'中断正在运行的目标 Actor，重新派发同一工单。Critic 继续按原标准评审。',
+  modification:'中断正在运行的目标 Actor，重新派发同一任务。Critic 继续按原标准评审。',
   escalation:'中断此 Feature 的 Actor 和 Critic，交 Planner 重排。需要改设计时再转 Designer。',
 };
 
@@ -321,17 +377,18 @@ function showFeedback(parent,version,task,run,plan,versions) {
     }
   }
   for(const record of version.feedback) showRecord(record);
-  if(!version.actorAttemptId || !plan || (runtime.readOnly && !runtime.feedbackDemo)) return;
+  if(!plan) return;
+  const readOnly=runtime.readOnly && !runtime.feedbackDemo;
+  if(readOnly) add(card,'p','当前是只读预览。','steering-hint');
   const current=versions.findLast(item=>item.report || item.actorError || item.review);
-  const active=run.plans.at(-1)===plan && run.steering?.status!=='pending' &&
-    (version.actorAttemptId===current?.actorAttemptId || (versions.at(-1)===version && version.actorRunning));
+  const active=!versions.length || versions.at(-1)===version || version===current;
   const buttons=add(card,'div','','steering-actions');
   const composer=add(card,'form','','steering-form');
   composer.hidden=true;
   for(const [kind,label] of Object.entries(feedbackActions)) {
-    const button=action(buttons,label,()=>open(kind),kind==='modification');
-    button.disabled=kind!=='comment' && (!active || (!runtime.feedbackDemo &&
-      !['executing','waiting','audit','awaiting_candidate',...(kind==='escalation'?['needs_design']:[])].includes(run.state)));
+    const button=action(buttons,label,()=>open(kind));
+    button.dataset.feedback=kind;
+    button.disabled=readOnly || !active || !canGiveTaskFeedback(run,plan,task,kind);
   }
   function open(kind) {
     composer.replaceChildren();
@@ -360,7 +417,7 @@ function showFeedback(parent,version,task,run,plan,versions) {
         composer.hidden=true;
         add(card,'p',result.notice || '已记录。','steering-hint');
         if(kind!=='comment' && !runtime.feedbackDemo) {
-          for(const other of buttons.querySelectorAll('button')) if(other.textContent!==feedbackActions.comment) other.disabled=true;
+          for(const other of buttons.querySelectorAll('button')) other.disabled=true;
         }
         await refresh(true);
       } catch(error) { message.textContent=error.message; }
@@ -370,119 +427,267 @@ function showFeedback(parent,version,task,run,plan,versions) {
   }
 }
 
-function showDelivery(panel,task,run,plan) {
-  const versions=taskDeliveries(task);
+function showDelivery(panel,task,run,plan,focusAttempt) {
+  const ids=plan ? new Set(taskAttemptsForPlan(run,plan,task.attempts).map(attempt=>attempt.id)) : null;
+  const versions=taskDeliveries(task).filter(version=>!ids || ids.has(version.actorAttemptId));
   add(panel,'h3','效果与证据');
   if(!versions.length) {
-    add(panel,'p','尚无交付记录。');
+    add(panel,'p','本 rev 尚无交付。沿用的交付可切换到原 rev 查看。');
+    showFeedback(panel,{feedback:task.userFeedback?.filter(item=>!item.attemptId) ?? []},task,run,plan,versions);
     return;
   }
-  const select=add(add(panel,'label','交付版本'),'select','');
+  const select=add(add(panel,'label','本 rev 的交付','delivery-select'),'select','');
   for(const version of versions.toReversed()) {
     add(select,'option','第 '+version.number+' 次 · '+version.status).value=version.number;
   }
-  select.value=versions.findLast(version=>version.report || version.actorError || version.review)?.number ?? versions.at(-1).number;
+  select.value=versions.find(version=>version.actorAttemptId===focusAttempt)?.number ??
+    versions.findLast(version=>version.report || version.actorError || version.review)?.number ?? versions.at(-1).number;
   const body=add(panel,'section','','delivery-evidence');
+  const candidate=document.createElement('section');
+  candidate.className='delivery-report candidate-report';
   function renderVersion() {
     const version=versions.find(item=>item.number===Number(select.value));
     body.replaceChildren();
-    add(body,'p',version.revision ? '候选 '+version.revision : version.status);
-    if(plan) add(body,'a','下载 Markdown').href='/api/artifact/'+run.id+'/'+plan.rev+'/deliveries/'+version.name;
     showFeedback(body,version,task,run,plan,versions);
+    candidate.replaceChildren();
+    candidate.hidden=!version.revision;
+    if(version.revision) {
+      add(candidate,'h4','候选提交 · '+version.revision.slice(0,12));
+      add(candidate,'code',version.revision);
+      const artifact=task.candidateArtifact;
+      if(artifact?.revision===version.revision) {
+        if(artifact.changedFiles.length) {
+          add(candidate,'h5','变更文件');
+          const files=add(candidate,'ul','');
+          for(const file of artifact.changedFiles) add(files,'li',file);
+        }
+        if(artifact.checks.length) {
+          add(candidate,'h5','检查结果');
+          const checks=add(candidate,'ul','');
+          for(const check of artifact.checks) add(checks,'li',check.name+' · '+check.result);
+        }
+      }
+    }
+    const reportPanel=add(body,'section','','delivery-report');
+    add(reportPanel,'h4','交付汇总');
     for(const link of version.links) {
-      openArtifact(add(body,'p',''),link.label+' · 外部入口',link.url);
+      openArtifact(add(reportPanel,'p',''),link.label+' · 外部入口',link.url);
     }
     for(const ref of version.references) {
       if(ref.kind==='image' && /^[a-f0-9-]{36}$/.test(ref.source) && /^[a-f0-9]{64}$/.test(ref.sha256)) {
         const url='/api/evidence/'+run.id+'/'+ref.source+'/'+ref.sha256;
-        const image=add(body,'img','','delivery-image');
+        const figure=add(reportPanel,'figure','','delivery-figure');
+        const image=add(figure,'img','','delivery-image');
         image.src=url;
         image.alt=ref.path;
         image.loading='lazy';
-        openArtifact(body,'打开原图 · '+ref.path,url);
-      } else if(ref.kind==='text') detail(body,ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : ''),ref.excerpt);
+        openArtifact(add(figure,'figcaption',''),'打开原图 · '+ref.path,url);
+      } else if(ref.kind==='text') detail(reportPanel,ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : ''),ref.excerpt);
     }
-    add(body,'h4',version.actorProvider==='operator' ? '交付报告 · 历史人工交接' : 'Actor 交付');
+    add(reportPanel,'h5',version.actorProvider==='operator' ? '交付报告 · 历史人工交接' : 'Actor 交付');
     const report=version.report ?? '本轮尚无交付报告。';
     if(report.length>1500) {
-      const reportGroup=add(body,'details','');
+      const reportGroup=add(reportPanel,'details','');
       add(reportGroup,'summary','展开完整交付报告');
       reportText(reportGroup,report);
-    } else reportText(body,report);
-    add(body,'h4','Critic 评审');
-    reportText(body,version.review?.reason ?? '本轮尚无 Critic 结论。');
+    } else reportText(reportPanel,report);
+    add(reportPanel,'h5','Critic 评审');
+    reportText(reportPanel,version.review?.reason ?? '本轮尚无 Critic 结论。');
     for(const review of version.reviewHistory) detail(body,'本轮较早的 Critic 意见',review.reason);
     if(version.actorError) detail(body,'执行失败',version.actorError).open=true;
     if(version.failure) {
       detail(body,'失败摘要',version.failure.stage+' · '+version.failure.reason).open=true;
-      if(plan) add(body,'a','下载 Planner 复盘视图').href='/api/artifact/'+run.id+'/'+plan.rev+'/post-mortem-task-'+task.id+'.md';
+      if(version.actorAttemptId===taskDeliveries(task).at(-1)?.actorAttemptId && (task.postMortem || task.deliveryFailure)) {
+        const review=add(body,'details','');
+        review.dataset.report='postmortem';
+        add(review,'summary','Planner 复盘');
+        reportText(review,failureReport(task,run.id));
+      }
     }
   }
   select.onchange=renderVersion;
   renderVersion();
+  return candidate;
 }
 
-function showTask(task, run) {
+function newestFirst(items, startedAt) {
+  return items.map((item,index)=>{
+    const value=Date.parse(startedAt(item));
+    return {item,index,time:Number.isFinite(value) ? value : -Infinity};
+  }).sort((a,b)=>(b.time-a.time) || (b.index-a.index));
+}
+
+function renderEventTime(parent,value) {
+  const date=new Date(value);
+  if(!value || Number.isNaN(date.getTime())) {
+    add(parent,'span','始发时间未记录');
+    return;
+  }
+  const time=add(parent,'time',date.toLocaleString());
+  time.dateTime=date.toISOString();
+}
+
+function showTask(task, run, {resume=false,artifact}={}) {
   const panel = $('taskDetail');
   panel.replaceChildren();
-  add(panel,'h2',task.title);
-  add(panel,'p',states[task.state] || task.state,'run-state');
+  if (featurePane!=='usage' && resume && run.state==='waiting') {
+    const notice=add(panel,'section','','notice');
+    add(notice,'p',run.notice);
+    if(!runtime.readOnly) action(notice,'恢复运行',async()=>{
+      try { await api('resume',{id:run.id}); $('detail').close(); await refresh(true); }
+      catch(error) { showError(error); }
+    });
+  }
+
+  add(panel,'h2',task.number?'T-'+task.number+' · '+task.title:task.title);
+  const taskPlan=run.plans.find(item=>item.tasks.includes(task));
+  const state=taskPlan ? effectiveTaskState(task,taskPlan.tasks) : task.state;
+  const status=taskPlan ? taskDisplayState(task,taskPlan.tasks,taskPlan===run.plans.at(-1) ? run : undefined) : (task.state==='accepted'?'approved':'pending');
+  const badge=add(panel,'span',status,'task-status');
+  badge.dataset.state=status;
+  if(taskPlan && status==='blocked') {
+    const reason=task.buildBlock?.message ?? task.deliveryFailure?.reason ?? task.attempts?.at(-1)?.error ?? run.notice;
+    if(reason) add(panel,'p',reason,'notice');
+  }
+  if(taskPlan && state==='blocked') {
+    const pending=unmetTaskDependencies(task,taskPlan.tasks).map(id=>{
+      const dependency=taskPlan.tasks.find(item=>item.id===id);
+      return dependency?.number ? 'T-'+dependency.number+' · '+dependency.title : dependency?.title ?? id;
+    });
+    add(panel,'p','尚未通过的上游任务：'+pending.join('、'),'muted');
+  }
   if (task.id === 'audit') {
     add(panel,'p',run.delivery==='candidate' ? '核对登记的代码提交、复验证据和设计成功标准。' : '按原设计的成功标准核对报告及其证据。');
     if (run.audit) add(panel,'pre',run.audit.note);
   } else {
-    const plan=run.plans.find(item=>item.tasks.includes(task));
-    showDelivery(panel,task,run,plan);
-    taskModels(panel,task,run);
-    taskUsage(panel,task,run);
-    if (task.workOrder && plan) {
-      documentArtifact(panel,task.workOrder.name,task.workOrder.markdown,run.id+'/'+plan.rev+'/'+task.workOrder.name);
-    } else {
-      detail(panel,'工单',task.instruction);
-      detail(panel,'验收标准',task.criteria);
+    const plan=taskPlan;
+    let candidate;
+    if (featurePane!=='usage') {
+      if(['transport_wait','build_wait'].includes(task.state) && run.state==='executing' && plan===run.plans.at(-1) && !runtime.readOnly) {
+        if(task.buildBlock) add(panel,'p',task.buildBlock.message,'notice');
+        action(panel,task.pendingBuild?'重新构建已有交付':'重试此任务',async()=>{
+          try {
+            await api('retry-task',{id:run.id,planRev:plan.rev,taskId:task.id,attemptId:task.buildBlock?.id ?? task.attempts.at(-1).id});
+            $('detail').close();
+            await refresh(true);
+          } catch(error) { showError(error); }
+        },true);
+      }
+      if (task.workOrder && plan) {
+        const workOrder=add(panel,'section','','delivery-report task-work-order');
+        add(workOrder,'h4',task.workOrder.name);
+        reportText(add(workOrder,'div','','rendered-markdown'),task.workOrder.markdown.replace(/^工单：/gm,'任务：'));
+      } else {
+        detail(panel,'任务',task.instruction);
+        detail(panel,'验收标准',task.criteria);
+      }
+      candidate=showDelivery(panel,task,run,plan,artifact?.attemptId);
+      if (task.postMortem && !task.deliveryFailure && plan) {
+        const name='post-mortem-task-'+task.id+'.md';
+        documentArtifact(panel,name,task.postMortem,run.id+'/'+plan.rev+'/'+name).dataset.report='postmortem';
+      } else if (task.postMortem && !task.deliveryFailure) detail(panel,'失败复盘与历史评审',task.postMortem).dataset.report='postmortem';
     }
-    if (task.candidateArtifact) {
-      const artifact=task.candidateArtifact;
-      detail(panel,'Actor Git 候选 · '+artifact.revision.slice(0,12),
-        [artifact.revision, ...artifact.changedFiles, ...artifact.checks.map(check=>check.name+' · '+check.result)].join('\n'));
+    if (featurePane==='usage') {
+      const scopedTask={...task,attempts:plan ? taskAttemptsForPlan(run,plan,task.attempts) : []};
+      taskModels(panel,scopedTask,run);
+      taskUsage(panel,scopedTask,run);
     }
-    if (task.postMortem && !task.deliveryFailure && plan) {
-      const name='post-mortem-task-'+task.id+'.md';
-      documentArtifact(panel,name,task.postMortem,run.id+'/'+plan.rev+'/'+name);
-    } else if (task.postMortem && !task.deliveryFailure) detail(panel,'失败复盘与历史评审',task.postMortem);
-    for (const attempt of task.attempts) {
-      const log = [attempt.model && [attempt.model,attempt.effort].filter(Boolean).join(' · '),attempt.routingReason,attempt.delegation && ('子任务 '+attempt.delegation.ticket+' · '+attempt.delegation.status+' · '+attempt.delegation.reason+(attempt.delegation.error?' · '+attempt.delegation.error:'')),requestLabel(attempt.request),requestLabel(attempt.delegation?.request,'子任务'),
-        requestLabel(attempt.delegation?.continuationRequest,'续答'),attempt.delegation?.diagnostic?.code,attempt.status, attempt.reason, attempt.diagnostic?.code, attempt.error,
-        attempt.referenceError,attempt.usage && JSON.stringify(attempt.usage)].filter(Boolean).join('\n');
-      detail(panel,attempt.phase + ' · ' + attempt.provider+' · 调度 rev '+(attempt.dispatchRev ?? 1),log).open=Boolean(attempt.diagnostic);
+    const attempts=plan ? taskAttemptsForPlan(run,plan,task.attempts) : [];
+    const showUsage=featurePane==='usage';
+    const logs=attempts.length ? add(panel,'section','','panel task-execution-log') : null;
+    const timeline=logs ? add(logs,'div','','timeline') : null;
+    if(logs) timeline.before(add(logs,'h3',showUsage?'本 rev 用量明细':'本 rev 执行明细'));
+    for (const {item:attempt} of timeline ? newestFirst(attempts,item=>item.startedAt) : []) {
+      const card=add(timeline,'article','','event-ticket execution-ticket');
+      card.dataset.severity=attempt.status==='error' ? 'error' :
+        attempt.accepted===false || attempt.status==='interrupted' ? 'warning' : attempt.status==='finished' ? 'success' : 'info';
+      const header=add(card,'div','','event-ticket-head');
+      add(header,'strong',(roleLabels[attempt.phase] ?? attempt.phase)+' · '+(attempt.model ?? attempt.provider));
+      const label=attempt.accepted===true ? '已通过' : attempt.accepted===false ? '已退回' :
+        ({error:'执行异常',finished:'已完成',running:'执行中',interrupted:'已中断'})[attempt.status] ?? attempt.status;
+      if(!showUsage) add(header,'span',label);
+      renderEventTime(header,attempt.startedAt);
+      if(showUsage) {
+        const fees=countRequests(modelRequests([attempt],run));
+        const used=usedMicros(attempt,fees);
+        const budget=attempt.protection?.costMicros;
+        const fee=add(card,'p','费用保护 '+dollarsMicros(used)+(budget?' / '+dollarsMicros(budget):''));
+        if(attempt.costLedger?.some(item=>item.state==='reserved')) fee.title='包含已预留的请求金额';
+        const bar=add(card,'progress','','attempt-cost-progress');
+        bar.max=budget || 1; bar.value=budget && used!==null ? Math.min(used,budget) : 0;
+        bar.setAttribute('aria-label','本次执行费用保护');
+        if(!budget || used===null) { bar.classList.add('progress-unavailable'); bar.setAttribute('aria-hidden','true'); }
+        const measured=observedColumns([fees],telemetryColumns);
+        const table=usageTable(card,['请求次数','异常次数','输入 Token','缓存命中','输出 Token','Token 合计','预计费用',...measured.map(item=>item.label)]);
+        const row=add(table,'tr','');
+        const values=[fees.calls,fees.errored,fees.input,fees.cached,fees.output,fees.total].map(tokenNumber);
+        for(const value of [...values,formatEstimatedCost(fees),...telemetryValues(fees,measured)]) add(row,'td',value);
+        if(attempt.pricingSnapshot && Object.keys(fees.recordedCosts).length) {
+          add(card,'p','按派工时价格估算 '+formatRecordedCost(fees)).title=attempt.pricingSnapshot.id;
+        }
+        continue;
+      }
+      const trace=attempt.delegation;
+      const log=[trace && '子任务 · '+trace.ticket+' · '+trace.status+(trace.error?' · '+trace.error:''),
+        attempt.reason,attempt.diagnostic?.code,attempt.error,attempt.referenceError].filter(Boolean).join('\n');
+      if(log) add(card,'pre',log);
+      const escalation=task.escalations?.[attempt.phase];
+      if(escalation?.to===attempt.ticket) add(card,'p','模型提档 · '+escalation.from+' → '+escalation.to+' · '+escalation.reason);
       for(const reference of attempt.references ?? []) {
         if(reference.kind==='image') {
-          const link=add(panel,'a',reference.path+' · '+reference.revision.slice(0,12));
+          const link=add(card,'a',[reference.path,reference.revision?.slice(0,12)].filter(Boolean).join(' · '));
           link.href='/api/evidence/'+run.id+'/'+attempt.id+'/'+reference.sha256;
           link.target='_blank';
           link.rel='noopener';
-        } else detail(panel,reference.path+(reference.start ? ':'+reference.start+'–'+reference.end : ''),reference.excerpt);
+        } else {
+          add(card,'p',reference.path+(reference.start ? ':'+reference.start+'–'+reference.end : ''));
+          if(reference.excerpt) add(card,'pre',reference.excerpt);
+        }
       }
     }
+    if(candidate) panel.append(candidate);
   }
   $('detail').showModal();
+  if(artifact) {
+    const target=artifact.kind==='postmortem' ? panel.querySelector('[data-report=postmortem]') : panel.querySelector('.delivery-report:not(.task-work-order)');
+    if(target?.localName==='details') target.open=true;
+    target?.scrollIntoView({block:'start'});
+  }
 }
 
-function swarmUsage(parent,attempts,phase,run) {
+const dollarsMicros=value=>value==null?'—':(value/1_000_000).toLocaleString('en-US',{style:'currency',currency:'USD',minimumFractionDigits:6,maximumFractionDigits:6});
+function usedMicros(attempt,stats) {
+  if(attempt?.costLedger?.length) return attempt.costLedger.reduce((sum,item)=>sum+item.amountMicros,0);
+  const costs=stats.costs;
+  if(Object.keys(costs).length) return Math.ceil(((costs.USD?.max ?? 0)+(costs.CNY?.max ?? 0)/usdCnyReference.rate)*1e6);
+  return stats.calls && !stats.unpriced ? 0 : null;
+}
+
+function swarmUsage(parent,attempts,phase,run,redo,label=roleLabels[phase],compact=false,plan=run.plans.at(-1)) {
   const agent=add(parent,'div','','swarm-usage');
-  add(agent,'span',roleLabels[phase],'swarm-role');
+  if(label) add(agent,'span',label,'swarm-role');
   const roleAttempts=attempts.filter(item=>item.phase===phase && !['operator','fixed'].includes(item.provider));
   const attempt=roleAttempts.at(-1);
-  const limits=attempt?.protection ?? {};
+  const rolePolicy=run.policy?.roles?.[phase];
+  const limits=attempt?.protection ?? (plan===run.plans.at(-1) ? rolePolicy?.protection : undefined) ?? {};
+  const revisionAttempts=roleAttemptsForRevision(run,phase,plan.rev);
+  const lastDispatch=revisionAttempts.filter(item=>item.phase===phase && item.provider!=='operator')
+    .reduce((latest,item)=>Math.max(latest,item.dispatchRev ?? 1),0);
+  const historicPolicy=plan!==run.plans.at(-1)
+    ? run.dispatchHistory?.find(item=>item.rev===lastDispatch)?.policy : undefined;
+  const agentLimit=(plan===run.plans.at(-1) ? run.policy : historicPolicy)?.roles?.[phase]?.maxCalls;
   const stats=countRequests(modelRequests(attempt ? [attempt] : [],run));
   const mainRounds=[attempt?.request,attempt?.delegation?.continuationRequest].map(item=>item?.turnsCompleted).filter(Number.isInteger);
   const swarmWall=attempt?.startedAt && (attempt.finishedAt || attempt.status==='running');
   const metrics=[
-    ['Token',stats.total,limits.tokens,tokenNumber],
     ['耗时',swarmWall ? Math.max(0,(Date.parse(attempt.finishedAt ?? new Date().toISOString())-Date.parse(attempt.startedAt))/1000) : null,limits.seconds,
       value=>value==null?'—':value.toFixed(1)+' 秒'],
     ['主会话轮次',mainRounds.length ? mainRounds.reduce((sum,value)=>sum+value,0) : null,limits.rounds,tokenNumber],
   ];
+  metrics.push(['Token',stats.total,limits.tokens,tokenNumber],
+    ['费用',usedMicros(attempt,stats),limits.costMicros,dollarsMicros],
+    ['返工次数',redo?.used ?? null,redo?.limit,tokenNumber],
+    ['智能体',countAgents(revisionAttempts,phase),agentLimit,tokenNumber]);
   for (const [label,value,limit,format] of metrics) {
     const metric=add(agent,'span','','swarm-metric');
     const number=add(metric,'span',format(value)+(limit?' / '+format(limit):''),'swarm-number');
@@ -492,20 +697,77 @@ function swarmUsage(parent,attempts,phase,run) {
     }
     add(metric,'span',label,'swarm-label');
     metric.append(number);
-    if (limit && value!==null) {
+    if (label==='智能体') metric.title='所选 rev 内该角色已启动的主智能体与子代理';
+    if (!compact) {
       const bar=add(metric,'progress','');
-      bar.max=limit;
-      bar.value=Math.min(value,limit);
+      bar.max=limit || 1;
+      bar.value=limit && value!==null ? Math.min(value,limit) : 0;
       bar.setAttribute('aria-label',roleLabels[phase]+' '+label);
-      if (number.dataset.wallStart) bar.dataset.wallLive='';
+      if (!limit || value===null) { bar.classList.add('progress-unavailable'); bar.setAttribute('aria-hidden','true'); }
+      if (number.dataset.wallStart && limit) bar.dataset.wallLive='';
     }
   }
+  if (compact) return;
   if (roleAttempts.length>1) {
     const total=countRequests(modelRequests(roleAttempts,run));
     add(agent,'span',roleAttempts.length+' 次执行 · 累计 '+tokenNumber(total.total)+' token','swarm-history');
   }
-  if (stats.calls>stats.withTotal) add(agent,'span',stats.withTotal+'/'+stats.calls+' 次请求有 Token','swarm-history');
-  if (attempt?.delegation?.request?.turnsCompleted!=null) add(agent,'span','子代理 '+attempt.delegation.request.turnsCompleted+' 轮','swarm-history');
+  const helperRounds=(attempt?.delegation?.helpers ?? [attempt?.delegation]).map(item=>item?.request?.turnsCompleted).filter(Number.isInteger);
+  if (helperRounds.length) add(agent,'span','子代理 '+helperRounds.reduce((sum,n)=>sum+n,0)+' 轮','swarm-history');
+}
+
+const graphViews=new Map();
+function enableGraphNavigation(header,viewport,board,key) {
+  const position=graphViews.get(key) ?? {scale:1,left:0,top:0};
+  graphViews.set(key,position);
+  const controls=add(header,'div','','dag-zoom');
+  const zoomOut=action(controls,'−',()=>zoom(position.scale/1.2));
+  zoomOut.setAttribute('aria-label','缩小任务图');
+  const reset=action(controls,'100%',()=>zoom(1));
+  reset.setAttribute('aria-label','重置任务图缩放');
+  const zoomIn=action(controls,'+',()=>zoom(position.scale*1.2));
+  zoomIn.setAttribute('aria-label','放大任务图');
+  const paint=()=>{
+    board.style.zoom=String(position.scale);
+    reset.textContent=Math.round(position.scale*100)+'%';
+    zoomOut.disabled=position.scale<=.35;
+    zoomIn.disabled=position.scale>=2.5;
+  };
+  function zoom(next,x=viewport.clientWidth/2,y=viewport.clientHeight/2) {
+    const scale=Math.max(.35,Math.min(2.5,next));
+    if(scale===position.scale) return;
+    const ratio=scale/position.scale;
+    const left=(viewport.scrollLeft+x)*ratio-x;
+    const top=(viewport.scrollTop+y)*ratio-y;
+    position.scale=scale;
+    paint();
+    viewport.scrollLeft=left;
+    viewport.scrollTop=top;
+  }
+  let drag;
+  viewport.addEventListener('pointerdown',event=>{
+    if(event.button!==0 || event.target.closest('button,a,input,select')) return;
+    drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:viewport.scrollLeft,top:viewport.scrollTop};
+    viewport.setPointerCapture(event.pointerId);
+    viewport.classList.add('is-panning');
+  });
+  viewport.addEventListener('pointermove',event=>{
+    if(drag?.id!==event.pointerId) return;
+    viewport.scrollLeft=drag.left+drag.x-event.clientX;
+    viewport.scrollTop=drag.top+drag.y-event.clientY;
+  });
+  for(const name of ['pointerup','pointercancel','lostpointercapture']) viewport.addEventListener(name,event=>{
+    if(drag?.id!==event.pointerId) return;
+    drag=undefined;
+    viewport.classList.remove('is-panning');
+  });
+  paint();
+  viewport.scrollLeft=position.left;
+  viewport.scrollTop=position.top;
+  viewport.addEventListener('scroll',()=>{
+    position.left=viewport.scrollLeft;
+    position.top=viewport.scrollTop;
+  });
 }
 
 function drawGraph(parent, run, plan, usage=false) {
@@ -514,7 +776,7 @@ function drawGraph(parent, run, plan, usage=false) {
   const canvas = add(board,'canvas','');
   canvas.setAttribute('aria-hidden','true');
   const currentPlan=plan===run.plans.at(-1);
-  const auditState=currentPlan && run.audit?.accepted ? 'accepted' :
+  const auditState=run.audit?.accepted && run.audit.planRev===plan.rev ? 'accepted' :
     currentPlan && ['awaiting_candidate','audit'].includes(run.state) ? run.state : 'blocked';
   const tasks = [...plan.tasks, { id:'audit', title:'最终 Audit', deps:plan.auditDeps, state:auditState }];
   const byId = new Map(tasks.map(task => [task.id,task]));
@@ -529,15 +791,16 @@ function drawGraph(parent, run, plan, usage=false) {
     for (const task of items) {
       const card = action(lane,'',()=>showTask(task,run));
       card.className='node';
-      card.dataset.state=task.state;
-      add(card,'span',task.id.toUpperCase(),'task-id');
-      add(card,'strong',task.title);
-      const blocked = task.state === 'ready' && task.deps.some(id => byId.get(id).state !== 'accepted');
-      card.dataset.state=blocked?'blocked':task.state;
-      add(card,'small',states[card.dataset.state]);
+      add(card,'strong',(task.number?'T-'+task.number+' · ':'')+task.title);
+      card.dataset.state=taskDisplayState(task,plan.tasks,currentPlan ? run : undefined);
+      const badge=add(card,'small',card.dataset.state,'task-status');
+      badge.dataset.state=card.dataset.state;
       if (usage && task.id!=='audit') {
-        swarmUsage(card,task.attempts,'actor',run);
-        swarmUsage(card,task.attempts,'critic',run);
+        const usageGrid=add(card,'div','','node-usage');
+        const attempts=taskAttemptsForPlan(run,plan,task.attempts);
+        const redos=task.redoes ?? 0;
+        swarmUsage(usageGrid,attempts,'actor',run,{used:redos,limit:run.maxRedoes},undefined,false,plan);
+        swarmUsage(usageGrid,attempts,'critic',run,undefined,undefined,false,plan);
       }
       if (task.deps.length) card.title = '依赖 ' + task.deps.join('、');
       cards.set(task.id,card);
@@ -545,20 +808,22 @@ function drawGraph(parent, run, plan, usage=false) {
   }
   requestAnimationFrame(()=>{
     const rect = board.getBoundingClientRect();
+    const zoom=Number(board.style.zoom) || 1;
     const scale = window.devicePixelRatio || 1;
-    canvas.width = Math.ceil(rect.width * scale);
-    canvas.height = Math.ceil(rect.height * scale);
+    const width=rect.width/zoom,height=rect.height/zoom;
+    canvas.width = Math.ceil(width * scale);
+    canvas.height = Math.ceil(height * scale);
     // Attribute sizes keep layout independent of the scaled canvas buffer.
-    canvas.style.width = rect.width + 'px';
-    canvas.style.height = rect.height + 'px';
+    canvas.style.width = width + 'px';
+    canvas.style.height = height + 'px';
     const ctx = canvas.getContext('2d');
     ctx.scale(scale,scale);
     ctx.strokeStyle='#8988a9';
     ctx.lineWidth=1.5;
     for (const task of tasks) for (const id of task.deps) {
       const source=cards.get(id).getBoundingClientRect(), target=cards.get(task.id).getBoundingClientRect();
-      const x=source.right-rect.left, y=source.top+source.height/2-rect.top;
-      const tx=target.left-rect.left, ty=target.top+target.height/2-rect.top;
+      const x=(source.right-rect.left)/zoom, y=(source.top+source.height/2-rect.top)/zoom;
+      const tx=(target.left-rect.left)/zoom, ty=(target.top+target.height/2-rect.top)/zoom;
       const mid=(x+tx)/2;
       ctx.beginPath();
       ctx.moveTo(x,y);
@@ -569,6 +834,8 @@ function drawGraph(parent, run, plan, usage=false) {
       ctx.stroke();
     }
   });
+  enableGraphNavigation(parent.querySelector('.dag-panel-head'),scroller,board,
+    run.id+'/'+plan.rev+'/'+(usage?'usage':'progress'));
 }
 
 export function featureGroups(runs) {
@@ -584,7 +851,7 @@ export function featureGroups(runs) {
 function renderIndex(content) {
   const groups = featureGroups(runs);
   const overview = add(content,'section','','overview index-heading');
-  add(overview,'h1','Feature 工作台');
+  add(overview,'h1','工作台');
   const panel = add(content,'section','','panel register');
   const tabs = add(panel,'div','','switcher list-tabs');
   groups.forEach((group,index)=>{
@@ -594,14 +861,14 @@ function renderIndex(content) {
   });
   const table = add(panel,'table','','registry');
   const labels = add(add(table,'thead',''),'tr','');
-  for (const label of ['Feature 名称','设计版本','状态','模型调用']) add(labels,'th',label);
+  for (const label of ['Designer','设计版本','状态','请求次数']) add(labels,'th',label);
   const body = add(table,'tbody','');
   for (const item of groups[listIndex].items) {
     const row=add(body,'tr','');
-    action(add(row,'td',''),item.title,()=>{selected=item.id; viewedRev=undefined; render();});
-    add(row,'td','rev '+item.designRev);
+    action(add(row,'td',''),designerName(item),()=>{selected=item.id; viewedRev=undefined; viewAll=''; render();});
+    add(row,'td','epoch '+(item.designRev-1));
     add(row,'td',runState(item));
-    add(row,'td',item.calls+' / '+item.maxCalls);
+    add(row,'td',String(item.calls));
   }
   if (!groups[listIndex].items.length) {
     const empty=add(panel,'div','','empty-board');
@@ -610,169 +877,446 @@ function renderIndex(content) {
     for(let i=0;i<3;i++) add(symbol,'i','');
     add(empty,'h3',['暂无进行中的 Feature','暂无已完成的 Feature','暂无已归档的 Feature'][listIndex]);
     add(empty,'p',['提交设计后，可在这里跟踪任务和验收结果。','通过最终验收的 Feature 会列在这里。','已完成的 Feature 可以从详情页归档。'][listIndex]);
-    if(listIndex===0) action(empty,'新建 Feature',()=>showSubmission(),true);
+    if(listIndex===0) action(empty,'新建功能',()=>showSubmission(),true);
   }
 }
 
-function renderPlanPicker(panel,run,plan) {
-  if (!plan) return;
-  const select=add(add(panel,'div','','toolbar'),'select','');
-  select.setAttribute('aria-label','计划版本');
-  for (const item of run.plans) add(select,'option','Plan rev '+item.rev).value=item.rev;
-  select.value=plan.rev;
-  select.onchange=()=>{ viewedRev=Number(select.value); render(); };
+function coordinates(run,plan) {
+  return plan.version ?? {epoch:run.designRev-1,ver:run.plans.findIndex(item=>item.rev===plan.rev),rev:0};
+}
+
+
+function designerEpochs(run) {
+  const byId=new Map(runs.map(item=>[item.id,item]));
+  let root=run;
+  while(root.previousId && byId.has(root.previousId)) root=byId.get(root.previousId);
+  const family=[];
+  for(let item=root;item;item=runs.find(candidate=>candidate.previousId===item.id)) family.push(item);
+  return family;
+}
+
+function renderPlanPicker(header,run,plan,aggregate=false,documentNavigation=false) {
+  const pickers=add(header,'div','','dag-versions');
+  const control=(key,file)=>{
+    if(!documentNavigation) return pickers;
+    const group=add(pickers,'div','','document-level');
+    const button=action(group,file,()=>{documentView=key;render();});
+    button.setAttribute('aria-pressed',String(documentView===key));
+    return group;
+  };
+  const epoch=add(control('design','设计 · design.md'),'select','');
+  epoch.setAttribute('aria-label','设计版本 epoch');
+  if(aggregate) add(epoch,'option','epoch all').value='all';
+  for(const item of designerEpochs(run)) add(epoch,'option','epoch '+(item.designRev-1)).value=item.id;
+  epoch.value=viewAll==='epoch'?'all':run.id;
+  epoch.onchange=()=>{
+    if(documentNavigation) documentView='design';
+    if(epoch.value==='all') viewAll='epoch';
+    else {selected=epoch.value;viewAll='';viewedRev=undefined;}
+    render();
+  };
+  if(!plan || viewAll==='epoch') return;
+  const version=add(control('plan','计划 · plan.md'),'select','');
+  version.setAttribute('aria-label','计划版本 ver');
+  if(aggregate) add(version,'option','ver all').value='all';
+  const groups=Map.groupBy(run.plans,item=>coordinates(run,item).ver);
+  for(const key of groups.keys()) add(version,'option','ver '+key).value=key;
+  const {ver}=coordinates(run,plan);
+  version.value=viewAll==='ver'?'all':ver;
+  version.onchange=()=>{
+    if(documentNavigation) documentView='plan';
+    if(version.value==='all') viewAll='ver';
+    else {viewAll='';viewedRev=groups.get(Number(version.value)).at(-1).rev;}
+    render();
+  };
+  if(viewAll==='ver') return;
+  const revision=add(control('orchestration','编排 · orchestration.md'),'select','');
+  revision.setAttribute('aria-label','编排修订 rev');
+  if(aggregate) add(revision,'option','rev all').value='all';
+  for(const item of groups.get(ver)) add(revision,'option','rev '+coordinates(run,item).rev).value=item.rev;
+  revision.value=viewAll==='rev'?'all':plan.rev;
+  revision.onchange=()=>{
+    if(documentNavigation) documentView='orchestration';
+    if(revision.value==='all') viewAll='rev';
+    else {viewAll='';viewedRev=Number(revision.value);}
+    render();
+  };
+}
+
+function renderGraphHeader(panel,run,plan,aggregate) {
+  const header=add(panel,'div','','dag-panel-head');
+  add(header,'h2','任务流水线').title='T-n 是跨编排修订保留的任务编号。执行顺序以依赖箭头为准。';
+  renderPlanPicker(header,run,plan,aggregate);
+}
+
+let documentView='design';
+
+function renderDocumentSections(parent,markdown,base) {
+  const rendered=document.createElement('div');
+  reportText(rendered,markdown,base);
+  let section;
+  for (const node of [...rendered.children]) {
+    if (!section || node.matches('h1,h2')) section=add(parent,'section','','version-document-section rendered-markdown');
+    section.append(node);
+  }
+}
+
+function renderVersionDocuments(content,run,plan) {
+  const panel=add(content,'section','','panel graph-panel version-documents');
+  const header=add(panel,'div','','dag-panel-head');
+  add(header,'h2','版本文档');
+  renderPlanPicker(header,run,plan,false,true);
+  const body=add(panel,'div','','version-document-body');
+  const selectedDocument=plan ? documentView : 'design';
+  const matchingPlan=selectedDocument==='design' ? run.plans[0] : selectedDocument==='plan' && plan
+    ? run.plans.find(item=>coordinates(run,item).ver===coordinates(run,plan).ver) : plan;
+  const summary=add(body,'section','','version-document-section version-change-summary');
+  add(summary,'h3','本次变更与原因');
+  const change=matchingPlan?.versionChanges?.[selectedDocument];
+  if(change) reportText(summary,change);
+  else add(summary,'p', !run.previousId && matchingPlan===run.plans[0] ? '首版。尚无 Planner 变更说明。' : '尚无 Planner 变更说明。','muted');
+  if (selectedDocument==='design') {
+    renderDocumentSections(body,run.design,'/api/artifact/'+run.id+'/design.md');
+    return;
+  }
+  if(!plan) {
+    add(body,'p','Planner 发布 DAG 后，这里会显示该版本的计划和编排。','muted');
+    return;
+  }
+  if(selectedDocument==='plan') {
+    renderDocumentSections(body,plan.markdown,'/api/artifact/'+run.id+'/'+plan.rev+'/plan.md');
+    return;
+  }
+  const cards=add(body,'div','','orchestration-cards');
+  const byId=new Map(plan.tasks.map(task=>[task.id,task]));
+  for(const task of [...plan.tasks,{title:'最终验收',deps:plan.auditDeps}]) {
+    const card=add(cards,'section','','version-document-section');
+    const title=task.number ? 'T-'+task.number+' · '+task.title : task.title;
+    add(card,'h3',title);
+    if(task.id) {
+      add(card,'p',({candidate:'候选提交',report:'报告',both:'候选提交和报告'})[task.output] ?? '报告','muted');
+      action(card,'查看任务',()=>showTask(task,run));
+    }
+    add(card,'h4','依赖');
+    if(task.deps?.length) {
+      const list=add(card,'ul','');
+      for(const id of task.deps) {
+        const upstream=byId.get(id);
+        add(list,'li',upstream ? (upstream.number?'T-'+upstream.number+' · ':'')+upstream.title : id);
+      }
+    } else add(card,'p','无');
+  }
+  const source=add(body,'details','','version-document-section');
+  add(source,'summary','orchestration.md 原文');
+  reportText(add(source,'div','','rendered-markdown'),plan.orchestration,'/api/artifact/'+run.id+'/'+plan.rev+'/orchestration.md');
+}
+
+function revisionScope(run,plans) {
+  return {...run,plans:plans.map(plan=>({...plan,tasks:plan.tasks.map(task=>({...task,attempts:taskAttemptsForPlan(run,plan,task.attempts)}))})),
+    plannerAttempts:[...new Set(plans.flatMap(plan=>plannerAttemptsForPlan(run,plan)))]};
+}
+
+function inboxTicket(parent,title,status,reason,{severity,next,dispatch}={}) {
+  const ticket=add(parent,'article','','inbox-ticket');
+  ticket.dataset.severity=severity;
+  const header=add(ticket,'div','','inbox-ticket-head');
+  add(header,'strong',({error:'阻塞',warning:'需要处理',info:'等待中'})[severity],'inbox-severity');
+  add(header,'span',status,'inbox-status');
+  add(ticket,'h3',title);
+  if (reason) add(ticket,'p',reason,'inbox-reason');
+  add(add(ticket,'p','','inbox-next'),'strong','下一步').after(' '+next);
+  if(dispatch) {
+    const message=add(ticket,'p',dispatch.receipt?.state==='delivered'?'已交接':dispatch.receipt?'回执待核对':'','inbox-handoff-message');
+    message.setAttribute('role','status');
+    if(!dispatch.receipt) {
+      const send=action(ticket,'交给 Designer',async()=>{
+        send.disabled=true;
+        message.textContent='正在交接…';
+        try { await api('designer-delegate',dispatch.input); message.textContent='已交接'; }
+        catch(error) { message.textContent=error.message; }
+        await refresh(true);
+      });
+    }
+  }
+  return ticket;
+}
+
+function renderInbox(inbox,run,handoff) {
+  add(inbox,'h2','待你处理');
+  const tickets=add(inbox,'div','','inbox-tickets');
+  const tasks=run.plans.at(-1)?.tasks ?? [];
+  const taskTitle=task=>(task.number?'T-'+task.number+' · ':'')+task.title;
+  const plan=run.plans.at(-1);
+  const makeTicket=(title,status,reason,severity,next)=>inboxTicket(tickets,title,status,reason,{severity,next});
+  const perform=async(path,extra={})=>{
+    try { await api(path,{id:run.id,...extra}); await refresh(true); }
+    catch(error) { showError(error); }
+  };
+  if(run.interventions?.length && !handoff) {
+    for(const issue of run.interventions) {
+      const task=tasks.find(item=>item.id===issue.taskId);
+      const status=[roleLabels[issue.role],({pause:'执行受阻',build:'构建环境受阻',transport:'等待请求重试',design:'等待裁决',capacity:'额度暂停'})[issue.kind]].filter(Boolean).join(' · ');
+      const receipt=run.designerInboxReceipts?.find(item=>item.key===issue.id);
+      const dispatch=receipt || (!runtime.readOnly && runtime.designerSender && run.designerThreadId) || (runtime.designerBridgePreview && runtime.designerSender && run.designerThreadId===runtime.designerBridgePreview) ?
+        {input:{id:run.id,interventionId:issue.id},receipt} : undefined;
+      const card=inboxTicket(tickets,issue.title,status,issue.reason,{severity:issue.severity,next:issue.next,dispatch});
+      if(!dispatch && !runtime.readOnly && run.designerThreadId) add(card,'p','桌面消息连接未配置。','muted');
+      if(task && issue.evidence) action(card,issue.evidence.kind==='postmortem'?'查看失败复盘':'查看最新交付报告',
+        ()=>showTask(task,run,{artifact:issue.evidence}));
+      if(task) action(card,'查看任务',()=>showTask(task,run,{resume:issue.kind==='pause'}));
+      if(!task && issue.kind==='pause' && !runtime.readOnly) action(card,'恢复运行',()=>perform('resume'));
+      if(!runtime.readOnly && issue.kind==='capacity') action(card,'应用全局调度',()=>showRunDispatch(run));
+      const linked=run.events.find((item,index)=>(item.id ?? 'legacy-'+index)===issue.eventId);
+      if(linked && linked.message!==issue.reason && linked.message!=='暂停：'+issue.reason) {
+        const log=add(card,'p','','inbox-related-event');
+        const link=add(log,'a','查看触发事件');
+        link.href='#run-event-'+issue.eventId;
+        link.onclick=event=>{
+          event.preventDefault();
+          const item=$('run-event-'+issue.eventId);
+          if(item){ item.scrollIntoView({block:'nearest'}); item.focus({preventScroll:true}); }
+        };
+      }
+    }
+    return;
+  }
+  const steer=run.steering;
+  if (steer && ['pending','design','planning'].includes(steer.status)) {
+    const task=tasks.find(item=>item.id===steer.taskId);
+    const card=makeTicket(task ? taskTitle(task) : '设计裁决',
+      {design:'等待设计裁决',pending:'反馈已登记',planning:'Planner 正在重排'}[steer.status],steer.note,steer.status==='design'?'error':'info',
+      steer.status==='design'?'确认设计意图，给 Planner 明确裁决。':'等待 Planner 处理已登记的反馈。',steer.status==='design');
+    if(task) action(card,'查看任务',()=>showTask(task,run));
+    return;
+  }
+  if (handoff) {
+    const reason=handoff.expired ? '执行窗口已结束。' :
+      handoff.canSubmit ? '登记实际候选和复验证据后，交由 Critic 评审。' : '等待依赖通过与 Actor 方案就绪。';
+    const card=makeTicket(taskTitle(handoff.task),'候选交接 · '+handoff.owner,reason,handoff.expired?'error':handoff.canSubmit?'warning':'info',
+      handoff.expired?'确认是否重新授权执行。':handoff.canSubmit?'核对并登记实际候选。':'等待依赖与 Actor 方案就绪。',handoff.expired || handoff.canSubmit);
+    action(card,'查看任务',()=>showTask(handoff.task,run));
+    if(handoff.canSubmit) action(card,'登记候选交接',()=>showTaskHandoff(run,handoff));
+    return;
+  }
+  if (run.state==='awaiting_candidate' || run.state==='audit') {
+    const audit=run.state==='audit';
+    const card=makeTicket(audit ? '最终 Audit' : '登记代码候选','等待验收',
+      audit ? '核对交付产物与设计成功标准。' : '报告已通过，等待实际 Git 提交和复验证据。','warning',
+      audit?'由主创记录最终验收结论。':'登记 Git 提交和复验证据。',!audit);
+    action(card,audit ? '查看并记录终验' : '登记候选',()=>audit ? showAudit(run) : showCandidate(run),true);
+    if(audit && run.delivery==='candidate' && !run.candidateExecution) action(card,'更新候选',()=>showCandidate(run));
+    return;
+  }
+  if (['merge_queued','merge_blocked','merge_deferred','integration_conflict','awaiting_merge','closing'].includes(run.state)) {
+    const draft=run.closeout?.target;
+    const card=makeTicket('Feature 合入',states[run.state],run.notice || (draft?.revision ? draft.branch+' ← '+draft.revision : ''),['merge_blocked','integration_conflict'].includes(run.state)?'error':run.state==='awaiting_merge'?'warning':'info',
+      run.state==='awaiting_merge'?'核对最终 SHA，由主创确认合入。':run.state==='merge_queued'?'等待仓库合入队列。':'查看当前集成状态和本地验证结果。');
+    if(draft?.conflicts?.length) detail(card,'冲突文件',draft.conflicts.join('\n'));
+    if(run.closeout?.repair?.report) detail(card,'集成修复报告',run.closeout.repair.report);
+    if(draft?.checks?.length) detail(card,'本地回归结果',draft.checks.map(check=>check.name+' · '+check.exitCode).join('\n'));
+    if(['merge_blocked','merge_deferred','awaiting_merge'].includes(run.state)) action(card,'检查集成候选',()=>perform('prepare-merge'));
+    if(['awaiting_merge','closing'].includes(run.state)) action(card,run.state==='awaiting_merge'?'确认合入':'继续收尾',
+      ()=>perform('confirm-merge',{planRev:run.audit.planRev,revision:draft?.revision}),true);
+    if(['merge_queued','merge_blocked','awaiting_merge'].includes(run.state)) action(card,'退出合入队列',()=>perform('defer-merge'));
+    return;
+  }
+  if (run.state==='waiting') {
+    const matching=tasks.filter(task=>taskNeedsHuman(task,run));
+    for(const task of matching) {
+      const phase=roleLabels[task.attempts.at(-1).phase];
+      const card=makeTicket(taskTitle(task),phase ? phase+' · 执行受阻' : '执行受阻',run.notice,'error','查看本次错误，排除原因后恢复运行。',true);
+      action(card,'查看任务',()=>showTask(task,run,{resume:true}));
+    }
+    if(!matching.length) {
+      const planning=run.resumeState==='planning';
+      const card=makeTicket(planning ? 'Planner 规划' : 'Feature 执行','已暂停',run.notice,'error','检查暂停原因，排除后恢复派工。',true);
+      if(!runtime.readOnly) action(card,'恢复运行',()=>perform('resume'));
+    }
+    return;
+  }
+  if (run.state==='needs_design') {
+    const failed=tasks.filter(task=>task.state==='failed');
+    for(const task of failed) {
+      const card=makeTicket(taskTitle(task),'等待裁决',task.deliveryFailure?.reason ?? task.attempts?.at(-1)?.error ?? run.notice,'error','查看复盘，决定重排任务或修改设计。',true);
+      action(card,'查看任务',()=>showTask(task,run));
+    }
+    if(!failed.length) makeTicket(run.dispatchHold ? '派工额度' : '设计裁决','等待处理',run.notice,'error',run.dispatchHold?'检查并调整本 rev 的角色上限。':'给 Planner 补充设计裁决。',true);
+    return;
+  }
+  for(const task of tasks.filter(task=>['transport_wait','build_wait'].includes(task.state))) {
+    const card=makeTicket(taskTitle(task),task.state==='build_wait'?'等待构建环境':'等待请求重试',
+      task.buildBlock?.message ?? task.attempts?.at(-1)?.error,'error',
+      task.state==='build_wait'?'恢复构建环境后重建候选。':'检查服务连接后重试该任务。',true);
+    action(card,'查看任务',()=>showTask(task,run));
+  }
+  if(!tickets.children.length) add(tickets,'p','当前无需人工处理。','inbox-empty');
 }
 
 function render() {
   const content = $('content');
   content.replaceChildren();
   const run = selectedRun();
-  $('crumb').textContent=run ? ' / '+run.title : '';
+  $('crumb').textContent=run ? ' / '+designerName(run) : '';
   if (!run) return renderIndex(content);
   const heading = add(content,'section','','overview');
-  add(heading,'h1',run.title);
-  add(heading,'p',runState(run)+' · 设计 rev '+run.designRev+(run.mode==='live'?' · 调度 rev '+dispatchRev(run):''),'run-state');
+  add(heading,'h1',designerName(run));
+  if(run.designerThreadId) {
+    const identity=add(heading,'p','','run-state');
+    add(identity,'span','Designer 会话 ID ');
+    add(identity,'code',run.designerThreadId);
+  }
+  const headerPlan=run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
+  const coordinate=headerPlan ? coordinates(run,headerPlan) : {epoch:run.designRev-1};
+  const versionStatus=Object.entries(coordinate).map(([level,value])=>level+' '+value).join(' / ');
+  add(heading,'p',runState(run)+' · '+versionStatus,'run-state');
   heading.classList.add('overview');
   const summary=summarizeUsage([run]);
   const meter=add(heading,'div','','budget');
-  add(meter,'small','已记录 Token');
+  add(meter,'small','Token 合计');
   add(meter,'b',tokenNumber(summary.total.total));
   const codex=summary.providers.find(row=>row.provider==='codex');
   add(meter,'small','其中 Codex');
   add(meter,'span',tokenNumber(codex?.total));
-  add(meter,'small','有 token 记录');
-  add(meter,'span',summary.total.withTotal+' / '+summary.total.calls+' 次');
-  add(meter,'small','派工上限');
-  add(meter,'span',run.calls+' / '+run.maxCalls);
+  add(meter,'small','请求次数');
+  add(meter,'span',run.calls);
+  const fees=add(meter,'div','','budget-fees');
+  const nativeUsd=summary.total.costs.USD?.max ?? 0;
+  const nativeCny=summary.total.costs.CNY?.max ?? 0;
+  const codexEquivalent=summary.total.subscriptionCosts.USD?.max;
+  const payable=nativeUsd+nativeCny/usdCnyReference.rate;
+  const known=Object.keys(summary.total.costs).length>0;
+  const displayUnits=value=>Math.round(value*10_000);
+  const displayPayable=displayUnits(payable);
+  const displayCodex=displayUnits(codexEquivalent ?? 0);
+  const dollars=units=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:4,maximumFractionDigits:4}).format(units/10_000);
+  add(fees,'small','费用估算 · USD','budget-fees-label');
+  add(fees,'span','API 牌价小计');
+  add(fees,'b',known || codexEquivalent!=null ? dollars(displayPayable+displayCodex) : '—','budget-amount');
+  if(codexEquivalent!=null) {
+    add(fees,'span','扣除 Codex（订阅）');
+    add(fees,'span',dollars(-displayCodex),'budget-amount');
+  }
+  add(fees,'strong','已估总成本','budget-total');
+  const amount=add(fees,'b',known ? dollars(displayPayable) : '—','budget-amount budget-total');
+  amount.title='高档牌价。旧 HTTP 请求缺用量时按输入字节和输出上限估算。人民币按 '+usdCnyReference.date+' ECB 参考汇率折算，1 USD ≈ '+usdCnyReference.rate.toFixed(4)+' CNY。';
   const tabs=add(content,'nav','','switcher feature-panes');
-  for (const [key,label] of [['progress','任务进展'],['usage','用量统计']]) {
-    const tab=action(tabs,label,()=>{ featurePane=key; render(); });
+  for (const [key,label] of [['progress','任务进展'],['documents','版本文档'],['usage','用量统计']]) {
+    const tab=action(tabs,label,()=>{ featurePane=key; if(key!=='usage') viewAll=''; render(); });
     tab.setAttribute('aria-pressed',String(featurePane===key));
   }
-  const usagePlan=run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
-  if (featurePane==='usage') {
-    const panel=add(content,'section','','panel feature-usage-panel');
-    const planner=add(panel,'section','','planner-usage');
-    swarmUsage(planner,run.plannerAttempts,'planner',run);
-    add(panel,'p','节点显示最近一次执行。Token 含子代理与续答。耗时按实际派工到结束计算，历史记录缺时间戳时留空。','muted');
-    renderPlanPicker(panel,run,usagePlan);
-    if (usagePlan) drawGraph(panel,run,usagePlan,true);
-    const breakdown=add(panel,'details','','usage-breakdown');
-    add(breakdown,'summary','按服务商、模型与任务查看明细');
-    renderUsageBreakdown(add(breakdown,'div','','usage-content'),run);
+  const usagePlan=headerPlan;
+  if(featurePane==='documents') {
+    renderVersionDocuments(content,run,usagePlan);
+    return;
+  }
+  if(featurePane==='usage') {
+    const panel=add(content,'section','','panel graph-panel usage-graph'+(viewAll?' usage-all':''));
+    renderGraphHeader(panel,run,usagePlan,true);
+    if(viewAll) {
+      const aggregate=add(panel,'div','','usage-aggregates');
+      const scopes=viewAll==='epoch' ? designerEpochs(run) : viewAll==='ver' ? [run] :
+        [revisionScope(run,run.plans.filter(item=>coordinates(run,item).ver===coordinates(run,usagePlan).ver))];
+      renderUsageSummaries(aggregate,scopes);
+      return;
+    }
+    const side=add(content,'aside','','inspector usage-inspector');
+    if(!usagePlan) {
+      add(panel,'p','尚未生成 DAG。','muted');
+      renderUsageSummaries(side,[run]);
+      return;
+    }
+    drawGraph(panel,run,usagePlan,true);
+    const scope=revisionScope(run,[usagePlan]);
+    const summary=renderUsageSummaries(side,[scope],{run,plan:usagePlan});
+    const ranking=add(content,'section','','panel usage-ranking');
+    renderTaskRanking(ranking,summary.tasks);
     return;
   }
   const side=add(content,'aside','','inspector');
   const inbox=add(side,'section','','panel inbox');
   const handoff=candidateHandoff(run,runtime);
-  add(inbox,'h2',handoff ? '候选交接' : '待你处理');
-  if (run.steering && ['pending','design','planning'].includes(run.steering.status)) {
-    const steer=run.steering;
-    add(inbox,'h3',steer.status==='design' ? '等待设计裁决' : steer.status==='pending' ? '反馈已登记' : 'Planner 正在确定返工范围');
-    detail(inbox,(feedbackActions[steer.action] ?? steer.action)+' · 交付 '+steer.version,
-      [steer.taskId,steer.revision,steer.note,steer.evidence].filter(Boolean).join('\n')).open=true;
-    const task=run.plans.at(-1)?.tasks.find(item=>item.id===steer.taskId);
-    if(task) action(inbox,'查看工单与证据',()=>showTask(task,run));
-  } else if (handoff) {
-    add(inbox,'h3','负责人 · '+handoff.owner);
-    add(inbox,'p',handoff.task.title+' · 计划 rev '+handoff.planRev);
-    add(inbox,'p',handoff.expired ? '执行窗口已结束，暂停交接。' :
-      handoff.canSubmit ? '登记实际候选提交和复验证据，工厂随后派独立 Critic。' : '等依赖通过和 Actor 方案就绪后可登记。');
-    if (handoff.task.proposal) detail(inbox,'查看 Actor 方案',handoff.task.proposal);
-    const review=latestCriticReview(handoff.task);
-    if (review) detail(inbox,'最新独立评审',review).open=true;
-    if (handoff.canSubmit) action(inbox,'登记候选交接',()=>showTaskHandoff(run,handoff),true);
-  } else if (run.state==='awaiting_candidate') {
-    add(inbox,'h3','等待登记代码候选');
-    add(inbox,'p','报告已通过。请登记工作区里的 Git 提交与复验证据，再进行验收。');
-    action(inbox,'登记候选',()=>showCandidate(run),true);
-  } else if (run.state==='audit') {
-    add(inbox,'h3','等待最终验收');
-    add(inbox,'p','核对交付产物与成功标准，记录本轮结论。');
-    action(inbox,'记录终验',()=>showAudit(run),true);
-    if (run.delivery==='candidate' && !run.candidateExecution) action(inbox,'更新候选',()=>showCandidate(run));
-  } else if (['merge_queued','merge_blocked','merge_deferred','integration_conflict'].includes(run.state)) {
-    add(inbox,'h3',states[run.state]);
-    if(run.closeout?.target?.conflicts) detail(inbox,'冲突文件',run.closeout.target.conflicts.join('\n'));
-    const repair=run.closeout?.repair;
-    if (repair?.report) detail(inbox,'集成修复报告',repair.report);
-    if (repair?.attempts.length) detail(inbox,'集成派工与评审',repair.attempts.map(attempt=>
-      [attempt.phase,attempt.status,attempt.reason ?? attempt.error].filter(Boolean).join(' · ')).join('\n'));
-    if(['merge_blocked','merge_deferred'].includes(run.state)) action(inbox,'重新准备集成',async()=>{
-      try { await api('prepare-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
-    });
-  } else if (['awaiting_merge','closing'].includes(run.state)) {
-    add(inbox,'h3',run.state==='awaiting_merge' ? '确认合入' : '收尾待完成');
-    if (run.closeout.target) add(inbox,'p',run.closeout.target.branch+' ← '+run.closeout.target.revision);
-    if(run.closeout.target?.checks?.length) detail(inbox,'本地回归结果',
-      run.closeout.target.checks.map(check=>check.name+' · 退出码 '+check.exitCode).join('\n'));
-    action(inbox,run.state==='awaiting_merge' ? '确认合入' : '继续收尾',async()=>{
-      try { await api('confirm-merge',{id:run.id,planRev:run.audit.planRev,revision:run.closeout.target?.revision}); await refresh(true); }
-      catch(error) { showError(error); }
-    },true);
-    if(run.state==='awaiting_merge') action(inbox,'重新检查集成候选',async()=>{
-      try { await api('prepare-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
-    });
-  } else if (run.state==='waiting') {
-    action(inbox,'恢复运行',async()=>{
-      try { await api('resume',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
-    });
-  } else if (run.state!=='needs_design') add(inbox,'p','当前无需人工处理。');
-  if(['merge_queued','merge_blocked','awaiting_merge'].includes(run.state)) action(inbox,'退出合入队列',async()=>{
-    try { await api('defer-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
-  });
-  if (!handoff && !run.archivedAt && run.mode==='live' && ['planning','executing','waiting','needs_design'].includes(run.state)) {
-    action(inbox,'调整后续派工',()=>showRunDispatch(run));
+  renderInbox(inbox,run,handoff);
+  const canAdjust=!handoff && !run.archivedAt && run.mode==='live' && ['planning','executing','waiting','needs_design'].includes(run.state);
+  const canRevise=!handoff && !run.archivedAt && run.state!=='closing' && !runs.some(item=>item.previousId===run.id);
+  const canAmend=!runtime.readOnly && !run.archivedAt && run.designerThreadId && run.plans.length &&
+    ['waiting','needs_design','executing','audit','awaiting_candidate'].includes(run.state);
+  if (!runtime.readOnly && (canAdjust || canRevise || canAmend || !run.designerThreadId)) {
+    const operations=add(heading,'div','','feature-operations');
+    if (!runtime.readOnly && !run.designerThreadId) action(operations,'绑定 Designer 会话',()=>showDesignerBinding(run));
+    if (canAdjust) action(operations,'应用全局调度',()=>showRunDispatch(run));
+    if (canAmend) action(operations,'授权 Designer 补充设计',()=>authorizeDesignerAmendment(run));
+    if (canRevise) action(operations,'开始新设计 epoch',()=>showSubmission(run));
   }
-  if (!handoff && !run.archivedAt && run.state!=='closing' && !runs.some(item=>item.previousId===run.id)) action(inbox,'提交新版设计',()=>showSubmission(run));
-  if (run.notice && !handoff) add(inbox,'p',run.notice,'notice');
-  const documents=add(content,'section','','panel documents');
-  add(documents,'h2','版本与产物');
-  if (run.mode==='live') for (const revision of [...(run.dispatchHistory ?? [{rev:1,...run}])].reverse()) {
-    const when=revision.at ? new Date(revision.at).toLocaleString()+'\n' : '';
-    detail(documents,'调度 rev '+revision.rev+(revision.rev===dispatchRev(run)?' · 当前':''),when+dispatchSummary(revision));
-  }
-  if (run.audit) detail(documents,'Audit 记录',run.audit.note);
-  if (run.closeout?.archive) {
-    detail(documents,'归档回执',[run.closeout.archive.path,'SHA-256 '+run.closeout.archive.sha256,
-      ...(run.closeout.mergedRevision ? ['合入 '+run.closeout.mergedRevision] : []),
-      ...(run.closeout.retained ?? []).map(item=>'保留 '+item.taskId+' · '+item.path)].join('\n'));
-  }
-  if (run.candidate) detail(documents,'已登记候选 · '+run.candidate.revision.slice(0,12),
-    [run.candidate.branch,run.candidate.revision,run.candidate.evidence,...run.candidate.changes].join('\n')).open=true;
-  documentArtifact(documents,'design.md',run.design,run.id+'/design.md');
-  for (let prior = runs.find(item => item.id === run.previousId); prior; prior = runs.find(item => item.id === prior.previousId)) {
-    const revision = prior;
-    action(documents,'查看设计 rev ' + revision.designRev,()=>{ selected=revision.id; viewedRev=undefined; render(); });
-  }
-  if (run.state === 'done' && !runs.some(item => item.previousId === run.id)) {
-    action(documents,run.archivedAt?'取消归档':'归档 Feature',async()=>{
+  if (!runtime.readOnly && run.state==='done' && !runs.some(item=>item.previousId===run.id)) {
+    action(heading,run.archivedAt?'取消归档':'归档',async()=>{
       try { await api('archive',{id:run.id,archived:!run.archivedAt}); await refresh(true); }
       catch(error) { showError(error); }
     });
   }
-  if (run.plannerAttempts.length) detail(documents,'规划调用记录',run.plannerAttempts.map(attempt=>{
-    const validation=attempt.validation;
-    const format=validation && ('设计 rev '+validation.designRev+' · 拟生成计划 rev '+validation.planRev+'\n'+JSON.stringify(validation.structure,null,2));
-    return ['调度 rev '+(attempt.dispatchRev ?? 1),attempt.model || attempt.provider,attempt.effort,attempt.routingReason,attempt.delegation && ('子任务 '+attempt.delegation.ticket+' · '+attempt.delegation.status+' · '+attempt.delegation.reason),requestLabel(attempt.request),requestLabel(attempt.delegation?.request,'子任务'),requestLabel(attempt.delegation?.continuationRequest,'续答'),attempt.status,attempt.diagnostic?.code,attempt.error,attempt.usage&&JSON.stringify(attempt.usage),format].filter(Boolean).join(' · ');
-  }).join('\n\n'));
 
   const plan = run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
   if (plan) {
     const panel = add(content,'section','','panel');
     panel.classList.add('graph-panel');
-    add(panel,'h2','任务流水线');
-    renderPlanPicker(panel,run,plan);
+    renderGraphHeader(panel,run,plan,false);
     drawGraph(panel,run,plan);
-    documentArtifact(documents,'plan.md',plan.markdown,run.id+'/'+plan.rev+'/plan.md');
-    documentArtifact(documents,'orchestration.md',plan.orchestration,run.id+'/'+plan.rev+'/orchestration.md');
   }
-  const history = add(side,'section','','panel timeline');
-  add(history,'h2','运行事件');
-  for (const event of run.events.slice().reverse()) {
-    const line=add(history,'p',event.message);
-    add(line,'small',' · '+new Date(event.at).toLocaleTimeString());
+  const history=add(side,'section','','panel timeline-panel');
+  add(history,'h2','运行日志');
+  const log=add(history,'div','','timeline');
+  if (!run.events.length) add(log,'p','暂无运行事件。','muted');
+  for (const {index,item:event} of newestFirst(run.events,event=>event.at)) {
+    const severity=event.severity ?? 'info';
+    const ticket=add(log,'article','','event-ticket');
+    ticket.dataset.severity=severity;
+    ticket.id='run-event-'+(event.id ?? 'legacy-'+index);
+    ticket.tabIndex=-1;
+    const header=add(ticket,'div','','event-ticket-head');
+    add(header,'strong',({error:'执行异常',warning:'需要留意',success:'进展',info:'运行记录'})[severity]);
+    if(event.taskId || event.role) add(header,'span',[event.taskId,roleLabels[event.role]].filter(Boolean).join(' · '));
+    renderEventTime(header,event.at);
+    add(ticket,'p',event.message);
   }
+}
+
+async function authorizeDesignerAmendment(run) {
+  try {
+    const grant=await api('designer-amendment-authorize',{id:run.id});
+    const panel=$('taskDetail');
+    panel.replaceChildren();
+    add(panel,'h2','Designer 设计补充授权');
+    add(panel,'p','将一次性授权交给已绑定的 Designer。提交后由 Codex Planner 重写计划，设计 epoch 保持原样。');
+    const payload=add(panel,'textarea','');
+    payload.readOnly=true;
+    payload.rows=7;
+    payload.value=JSON.stringify({endpoint:location.origin+'/api/designer-amendment',id:run.id,
+      designerThreadId:grant.designerThreadId,key:grant.key,note:'填写主创授权的补充意见'},null,2);
+    add(panel,'p','授权有效至 '+new Date(grant.expiresAt).toLocaleTimeString()+'。Designer 可用 scripts/submit-designer-amendment.mjs 提交。','muted');
+    $('detail').showModal();
+  } catch(error) { showError(error); }
+}
+
+function showDesignerBinding(run) {
+  const panel=$('taskDetail');
+  panel.replaceChildren();
+  add(panel,'h2','绑定 Designer 会话');
+  const form=add(panel,'form','');
+  const thread=add(add(form,'label','Designer 会话 ID'),'input','');
+  Object.assign(thread,{required:true,maxLength:36});
+  const error=add(form,'p','','message');
+  const submit=add(form,'button','绑定','primary');
+  submit.type='submit';
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    submit.disabled=true;
+    try {
+      await api('designer-bind',{id:run.id,threadId:thread.value});
+      $('detail').close();
+      await refresh(true);
+    } catch(failure) { modalError(error,failure); }
+    finally { submit.disabled=false; }
+  };
+  $('detail').showModal();
 }
 
 function modalError(parent,error) { parent.textContent=error.message; }
@@ -781,9 +1325,11 @@ async function showRunDispatch(run) {
     const preview=await api('run-dispatch',{id:run.id,preview:true});
     const panel=$('taskDetail');
     panel.replaceChildren();
-    add(panel,'h2','调整后续派工');
-    add(panel,'p','已发出的调用继续使用原模型。应用后，待派工任务和后续重试采用新的调度设置，已用调用次数继续累计。');
-    detail(panel,'本 Feature 当前 · 调度 rev '+preview.rev,dispatchSummary(preview.current)).open=true;
+    add(panel,'h2','应用全局调度');
+    add(panel,'p','已发出的调用继续使用原模型。应用后，待派工任务和后续重试采用新的调度设置，当前 rev 已用额度继续累计。');
+    const version=run.plans.length ? coordinates(run,run.plans.at(-1)) : {epoch:run.designRev-1};
+    const versionPath=Object.entries(version).map(([key,value])=>key+' '+value).join(' / ');
+    detail(panel,versionPath+' · 派工配置 #'+preview.rev,dispatchSummary(preview.current)).open=true;
     const order=preview.next.ticketOrder?.map(ticket=>ticket.label).join(' → ');
     detail(panel,'当前全局默认',dispatchSummary(preview.next)+(order?'\n梯度 '+order:'')).open=true;
     const message=add(panel,'p','','message');
@@ -883,9 +1429,13 @@ async function showSubmission(run) {
   $('deliveryField').hidden=!candidateEnabled && run?.delivery!=='candidate';
   $('delivery').disabled=Boolean(run);
   $('delivery').value=run?.delivery ?? 'report';
-  $('submitTitle').textContent=run?'提交新版设计':'新建 Feature';
+  $('submitTitle').textContent=run?'提交新版设计':'新建功能';
   $('featureTitle').value=run?.title ?? '';
+  $('submissionDesignerField').hidden=Boolean(run);
+  $('submissionDesignerId').required=!run;
+  $('submissionDesignerId').value='';
   $('design').value=run?.design ?? '';
+  $('design').placeholder='## 目标\n\n## 动机\n\n## 成功标准\n\n## 范围与约束\n\n## 候选方案';
   $('designFile').value='';
   $('evidence').value=run?.evidence ?? '';
   $('submitError').textContent='';
@@ -906,7 +1456,7 @@ if (typeof document !== 'undefined') {
     try {
       await api('dispatch');
       const result=await api('submit',{
-        title:$('featureTitle').value, design:$('design').value, evidence:$('evidence').value, mode:'live', previousId, delivery:$('delivery').value,
+        title:$('featureTitle').value, designerThreadId:$('submissionDesignerId').value.trim() || undefined, design:$('design').value, evidence:$('evidence').value, mode:'live', previousId, delivery:$('delivery').value,
       });
       selected=result.id;
       viewedRev=undefined;
@@ -924,18 +1474,17 @@ function renderDispatch(policy) {
   protection.replaceChildren();
   taskTokenBudget=policy.taskTokenBudget ?? 0;
   add(protection,'h3','执行保护');
-  const guards=add(protection,'div','','dispatch-controls');
-  const protectionRows=usageTable(protection,['角色','时间限制','轮次限制','Token 限制']);
-  const advanced=add(protection,'details','','dispatch-advanced');
-  add(advanced,'summary','高级设置 · 派工次数保护');
-  add(advanced,'p','以下上限仍会暂停派工，用于防止控制器重复派发。','muted');
-  const limits=add(advanced,'div','','dispatch-controls');
-  const numeric = (parent, label, value, min, max) => {
-    const input = add(add(parent,'label',label),'input','');
-    Object.assign(input,{type:'number',required:true,min,value});
+  const protectionRows=usageTable(protection,['角色','时间限制','轮次限制','Token 限制','费用限制','返工限制','智能体上限']);
+  const numeric=(parent,label,value,min,max,unit,step='1')=>{
+    const line=add(parent,'label','','protection-input');
+    const input=add(line,'input','');
+    Object.assign(input,{type:'number',required:true,min,value,step});
     if (max!==undefined) input.max=max;
+    input.setAttribute('aria-label',label);
+    if (unit) add(line,'span',unit);
     return input;
   };
+  let redoes,plannerRedoes;
   const roles = Object.entries(policy.roles).map(([phase, role]) => {
     const group = add(fields,'fieldset','');
     add(group,'legend',phase === 'actor' ? 'Actor' : phase === 'planner' ? 'Planner' : 'Critic');
@@ -958,38 +1507,39 @@ function renderDispatch(policy) {
     };
     ceiling.onchange=update;
     update();
-    const limit=numeric(limits,roleLabels[phase]+' 派工上限',role.maxCalls,1,40);
     const row=add(protectionRows,'tr','');
-    add(row,'th',roleLabels[phase]);
-    const seconds=numeric(add(row,'td',''),'秒',role.protection?.seconds ?? 0,0,3600);
-    const rounds=numeric(add(row,'td',''),'主会话轮次',role.protection?.rounds ?? 0,0,100);
-    const tokens=numeric(add(row,'td',''),'仅观察',role.protection?.tokens ?? 0,0,100_000_000);
-    seconds.setAttribute('aria-label',roleLabels[phase]+' 时间限制');
-    rounds.setAttribute('aria-label',roleLabels[phase]+' 轮次限制');
-    tokens.setAttribute('aria-label',roleLabels[phase]+' Token 限制');
+    const roleName=roleLabels[phase];
+    add(row,'th',roleName+(phase==='planner'?'（每次编排）':'（每个节点）'));
+    const minutes=numeric(add(row,'td',''),roleName+' 时间限制',Number(((role.protection?.seconds ?? 0)/60).toFixed(2)),0,60,'分钟','0.01');
+    const rounds=numeric(add(row,'td',''),roleName+' 轮次限制',role.protection?.rounds ?? 0,0,100,'轮（主对话）');
+    const tokens=numeric(add(row,'td',''),roleName+' Token 限制',(role.protection?.tokens ?? 0)/1_000_000,0,100,'百万个','any');
+    const fee=numeric(add(row,'td',''),roleName+' 费用限制',(role.protection?.costMicros ?? 0)/1e6,0,100000,'USD','0.000001');
+    const redoCell=add(row,'td','');
+    if (phase==='planner') plannerRedoes=numeric(redoCell,'Planner 返工限制',policy.plannerRevisions ?? 1,0,undefined,'次（rev + ver）');
+    if (phase==='actor') redoes=numeric(redoCell,'Actor 返工限制',policy.maxRedoes,0,undefined,'次（Critic 退回）');
+    if (phase==='critic') redoCell.textContent='—';
+    const limit=numeric(add(row,'td',''),roleName+' 智能体上限',role.maxCalls,1,40,'个');
     return [phase,()=>{
       const ticket=available.find(item=>item.id===model.value);
       return {provider:ticket.provider,model:ticket.model,effort:ticket.effort,ticket:ticket.id,ceiling:ceiling.value,maxCalls:Number(limit.value),
-        protection:{seconds:Number(seconds.value),rounds:Number(rounds.value),tokens:Number(tokens.value)}};
+        protection:{seconds:Math.round(Number(minutes.value)*60),rounds:Number(rounds.value),tokens:Math.round(Number(tokens.value)*1_000_000),costMicros:Math.round(Number(fee.value)*1_000_000)}};
     }];
   });
-  const total=numeric(limits,'每个 Feature 版本总派工上限',policy.maxCalls,1,40);
-  const task=numeric(limits,'单工单派工上限（Actor 与 Critic）',policy.taskCalls,1,40);
-  const redoes=numeric(guards,'每节点返工上限',policy.maxRedoes,0);
-  add(guards,'p','Critic 退回后，允许 Actor 按评审意见再次执行的次数。','muted');
-  protection.insertBefore(guards,advanced);
-  const help=add(protection,'p','每次角色执行单独计数，填 0 关闭该项。轮次只在执行器能上报时检查。Token 仅观察，含子代理与续答。','muted');
-  protection.insertBefore(help,advanced);
+  const notes=add(protection,'ol','','protection-notes');
+  add(notes,'li','时间、轮次和 Token 按每次角色执行计。填 0 关闭。Token 含子代理与续答，收到用量后检查；达到限制后只保留一次 Actor 收尾机会。');
+  add(notes,'li','费用按单次角色执行的额外 API 支出计，合并子代理和续答。派工前预留，按上报用量结算；未上报时保留预留金额。填 0 关闭。');
+  add(notes,'li','Planner 返工按当前 epoch 已发布的新 rev 或 ver 计。Actor 返工按当前节点被 Critic 退回后的重做计。填 0 表示不返工。');
+  add(notes,'li','每次主角色执行和每个实际启动的子代理各计一个智能体。主代理续答不另计。每个角色的智能体额度按 rev 分开计数。旧 rev 的用量保留。');
   $('dispatchForm').onsubmit=async event=>{
     event.preventDefault();
     const message=$('dispatchMessage');
     try {
       const saved=await api('dispatch',{
         roles:Object.fromEntries(roles.map(([phase,read])=>[phase,read()])),
-        maxCalls:Number(total.value),taskCalls:Number(task.value),maxRedoes:Number(redoes.value),
+        maxRedoes:Number(redoes.value),plannerRevisions:Number(plannerRedoes.value),
       });
       taskTokenBudget=saved.taskTokenBudget;
-      message.textContent='已保存。新 Feature 使用该配置；已有 Feature 可选择「调整后续派工」。';
+      message.textContent='已保存。新 Feature 使用该配置；已有 Feature 可在工作台顶部选择「应用全局调度」。';
     } catch(error) { modalError(message,error); }
   };
 }
@@ -1303,7 +1853,7 @@ function renderSettings() {
   }
 }
 if (typeof document !== 'undefined') {
-  $('home').onclick=()=>{selected=undefined; viewedRev=undefined; featurePane='progress'; render();};
+  $('home').onclick=()=>{selected=undefined; viewedRev=undefined; featurePane='progress'; viewAll=''; render();};
   for (const tab of $('settingsTabs').querySelectorAll('button')) {
     tab.onclick=()=>{
       for (const item of $('settingsTabs').querySelectorAll('button')) item.setAttribute('aria-pressed',String(item===tab));

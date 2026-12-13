@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { captureCandidateBase } from './candidate.mjs';
@@ -46,16 +46,17 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
 
   function taskCheckout(run,plan,task) {
     const folder=join(root,'tasks',run.id);
-    const name=checkoutName(plan,task,task.previousCheckouts?.length ?? 0);
+    const source=task.checkout ? {rev:task.checkout.planRev ?? task.originPlanRev ?? plan.rev} : plan;
+    const name=checkoutName(source,task,task.previousCheckouts?.length ?? 0);
     const branch='codex/factory/'+run.id+'/'+name;
     const path=join(folder,name);
     if (task.checkout) {
-      if (task.checkout.path!==path || task.checkout.branch!==branch) throw new Error('工单工作区登记不匹配');
+      if (task.checkout.path!==path || task.checkout.branch!==branch) throw new Error('任务工作区登记不匹配');
       return task.checkout;
     }
     mkdirSync(folder,{recursive:true});
     git(feature,'worktree','add','-b',branch,path,run.candidateHead);
-    return {...captureCandidateBase(path)};
+    return {...captureCandidateBase(path),planRev:plan.rev};
   }
 
   function target(revision) {
@@ -148,12 +149,37 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
     });
   }
 
-  function seal(run) {
+  function registeredCheckouts(run,ancestors) {
+    const current=new Set(run.plans.at(-1)?.tasks.map(task=>task.checkout?.path));
+    const entries=new Map();
+    for (const owner of [...ancestors,run]) for (const plan of owner.plans) for (const task of plan.tasks) {
+      for(const [generation,checkout] of [...(task.previousCheckouts ?? []),task.checkout].entries()) {
+        if (!checkout || entries.has(checkout.path)) continue;
+        const origin={rev:checkout.planRev ?? task.originPlanRev ?? plan.rev};
+        const name=checkoutName(origin,task,generation);
+        entries.set(checkout.path,{owner,checkout,taskId:task.id,name,orphan:!current.has(checkout.path)});
+      }
+    }
+    return [...entries.values()];
+  }
+
+  function cleanCheckout(run,{checkout,name}) {
+    const {path,branch}=checkout;
+    if (path!==join(root,'tasks',run.id,name) || branch!=='codex/factory/'+run.id+'/'+name) {
+      throw new Error('回收路径不属于此任务');
+    }
+    const current=captureCandidateBase(path);
+    if (current.branch!==branch || git(path,'status','--porcelain','--ignored')) throw new Error('工作区有本地内容或分支已切换');
+    return current.baseline;
+  }
+
+  function seal(run,{ancestors=[]}={}) {
     const dir=join(root,'archives',run.id);
     mkdirSync(dir,{recursive:true});
     const archive=join(dir,'feature.json.gz');
     if (!existsSync(archive)) {
       const artifacts=[];
+      const orphanCheckouts=[];
       let bytes=0;
       const add=(path,content)=>{
         bytes+=content.length;
@@ -161,8 +187,10 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
         artifacts.push({path,sha256:sha256(content),content:content.toString('base64')});
       };
       add('design.md',Buffer.from(run.design));
+      if (ancestors.length) add('previous-epochs.json',Buffer.from(JSON.stringify(ancestors)));
       for(const plan of run.plans) {
         const prefix='plan-'+plan.rev+'/';
+        add(prefix+'plan.md',Buffer.from(plan.markdown));
         add(prefix+'orchestration.md',Buffer.from(plan.orchestration));
         for(const task of plan.tasks) {
           if(task.workOrder) add(prefix+task.workOrder.name,Buffer.from(task.workOrder.markdown));
@@ -189,7 +217,24 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
           }
         }
       }
-      const content=Buffer.from(JSON.stringify({schemaVersion:1,run,artifacts}));
+      for(const entry of registeredCheckouts(run,ancestors).filter(item=>item.orphan && existsSync(item.checkout.path))) {
+        let head;
+        try { head=cleanCheckout(entry.owner,entry); } catch { continue; }
+        try { git(main,'merge-base','--is-ancestor',head,run.closeout.mergedRevision); continue; } catch {}
+        const ref='refs/heads/'+entry.checkout.branch;
+        const tag=entry.owner.id+'-'+entry.name;
+        const bundlePath='orphan-worktrees/'+tag+'.bundle';
+        const temporary=join(dir,tag+'.bundle.pending');
+        try {
+          if(existsSync(temporary)) unlinkSync(temporary);
+          git(feature,'bundle','create',temporary,ref);
+          git(feature,'bundle','verify',temporary);
+          if(git(feature,'bundle','list-heads',temporary,ref)!==head+' '+ref) throw new Error('孤立任务归档提交不匹配');
+          add(bundlePath,readFileSync(temporary));
+          orphanCheckouts.push({path:entry.checkout.path,head,bundlePath});
+        } finally {if(existsSync(temporary)) unlinkSync(temporary);}
+      }
+      const content=Buffer.from(JSON.stringify({schemaVersion:1,run,artifacts,orphanCheckouts}));
       const temporary=archive+'.pending';
       writeFileSync(temporary,gzipSync(content));
       if (!gunzipSync(readFileSync(temporary)).equals(content)) throw new Error('归档回读校验失败');
@@ -207,23 +252,24 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
     return {path:archive,sha256:hash};
   }
 
-  function collect(run) {
+  function collect(run,{ancestors=[]}={}) {
     const retained=[];
-    for (const plan of run.plans) for (const task of plan.tasks) {
-      const checkouts=[...(task.previousCheckouts ?? []),task.checkout];
-      for(const [generation,checkout] of checkouts.entries()) {
-      if (!checkout || !existsSync(checkout.path)) continue;
-      const {path,branch}=checkout;
-      const name=checkoutName(plan,task,generation);
+    const archive=readFileSync(run.closeout.archive.path);
+    if (sha256(archive)!==run.closeout.archive.sha256) throw new Error('回收前归档校验失败');
+    const saved=JSON.parse(gunzipSync(archive));
+    const archived=new Map((saved.orphanCheckouts ?? []).map(item=>[item.path,item]));
+    for (const entry of registeredCheckouts(run,ancestors)) {
+      const {checkout,taskId,orphan}=entry;
+      if (!existsSync(checkout.path)) continue;
       try {
-        if (path!==join(root,'tasks',run.id,name) || branch!=='codex/factory/'+run.id+'/'+name) {
-          throw new Error('回收路径不属于此工单');
+        const head=cleanCheckout(entry.owner,entry);
+        try { git(main,'merge-base','--is-ancestor',head,run.closeout.mergedRevision); }
+        catch (error) {
+          const receipt=archived.get(checkout.path);
+          if (!orphan || receipt?.head!==head || !saved.artifacts.some(file=>file.path===receipt.bundlePath)) throw error;
         }
-        if (captureCandidateBase(path).branch!==branch || git(path,'status','--porcelain','--ignored')) throw new Error('工作区有本地内容或分支已切换');
-        git(main,'merge-base','--is-ancestor',git(path,'rev-parse','HEAD'),run.closeout.mergedRevision);
-        git(feature,'worktree','remove',path);
-      } catch { retained.push({taskId:task.id,path}); }
-      }
+        git(feature,'worktree','remove',checkout.path);
+      } catch { retained.push({taskId,path:checkout.path}); }
     }
     const draft=run.closeout.target;
     for(const checkout of [draft?.repairCheckout,draft?.verifyCheckout].filter(Boolean)) {

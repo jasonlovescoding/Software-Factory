@@ -148,6 +148,7 @@ export function createCandidateExecutor(path,profile) {
     try {
       buildResult=buildCandidate?.(changes);
     } catch(error) {
+      if(error.code==='candidate-build-infrastructure') throw error;
       const detail=typeof error.status==='number' ? '退出码 '+error.status :
         (error.code ? '执行错误 '+error.code : error.message);
       throw rejected('候选固定构建失败：'+detail);
@@ -195,7 +196,7 @@ export function createCandidateExecutor(path,profile) {
     if (Buffer.byteLength(diff)>diffBytes || !diff) throw new Error('候选差异超出独立评审输入限制或为空');
     return {...artifact,diff};
   }
-  return {workspace,fingerprint,files:[...policy.files],editMode,input,apply,evidence,
+  return {workspace,fingerprint,files:[...policy.files],editMode,input,apply,evidence,preflight:buildCandidate?.preflight,
     inWorkspace:path=>createCandidateExecutor(path,profile),
     conflictWorkspace(path,paths) {
       if(paths.some(file=>!policy.files.includes(file))) throw new Error('冲突涉及 Actor 白名单以外的文件');

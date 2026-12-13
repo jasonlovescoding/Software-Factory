@@ -3,7 +3,9 @@ export const planLimits = Object.freeze({
 });
 
 export const plannerContract = [
-  'Return either a plan with top-level "plan" and "tasks", or one top-level "needsDesign" string.',
+  'Return a plan with top-level "plan" and "tasks", a scoped orchestration patch, or a top-level "needsDesign" string.',
+  'When previousDag exists and only failed or escalated nodes need repair, return {"replan":"patch","remove":["old-id"],"tasks":[{"id":"fresh-id","replaces":["old-id"],"title":"...","instruction":"...","criteria":"...","deps":[]}]}. Omit plan.md and all unaffected tasks. Remove or replace each directly affected node. Use replacements to identify lineage.',
+  'For a designAmendment or a change of strategy, return a complete replacement plan and tasks. Reference verified reusableArtifacts; preserve their origins and do not assume unverified work is accepted.',
   'The plan is nonblank Markdown up to ' + planLimits.plan + ' characters. The top-level tasks array must contain 1 to ' + planLimits.tasks + ' task objects.',
   'Each task requires nonblank strings: id (up to ' + planLimits.id + ', lowercase ASCII letters, digits and hyphens only), title (up to ' + planLimits.title +
     '), instruction (up to ' + planLimits.instruction + '), criteria (up to ' + planLimits.criteria + '). IDs must be unique.',

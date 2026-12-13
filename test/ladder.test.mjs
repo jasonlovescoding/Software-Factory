@@ -110,12 +110,12 @@ test('routes lighter tasks, delegates below the role ceiling, and counts every r
     assert.equal(state.calls,7);
     const [extract,review]=state.plans[0].tasks;
     assert.equal(extract.attempts[0].ticket,'siliconflow');
-    assert.match(extract.attempts[0].routingReason,/工单覆盖/);
+    assert.match(extract.attempts[0].routingReason,/任务覆盖/);
     assert.match(state.plans[0].orchestration,/"routing"/);
     assert.equal(extract.attempts.at(-1).routingReason,'全局默认');
     assert.equal(extract.attempts[0].delegation.ticket,'local');
     assert.equal(extract.attempts[0].usage.total_tokens,11);
-    assert.equal(extract.attempts[0].delegation.usage.total_tokens,12);
+    assert.equal(extract.attempts[0].delegation.helpers[0].usage.total_tokens,12);
     assert.equal(extract.attempts[0].delegation.continuationUsage.total_tokens,13);
     assert.equal(review.attempts[0].ticket,'deepseek');
     assert.equal(calls.filter(call=>call[1]==='local').length,1);
@@ -254,7 +254,7 @@ test('Actor at its round cap hands its report to Critic through normal review',a
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
   try {
-    ctl.configureDispatch({roles:{actor:{protection:{rounds:1,tokens:100}}}});
+    ctl.configureDispatch({roles:{actor:{protection:{rounds:1,tokens:400}}}});
     const run=ctl.submit({title:'Protection',design:'Test handoff',mode:'live'},[]);
     await ctl.drain();
     const result=ctl.get(run.id);
@@ -311,5 +311,25 @@ test('accepts a node redo limit above three for both live and fixed runs',()=>{
     assert.equal(ctl.submit({title:'Live',design:'Check redo settings',mode:'live'},[]).maxRedoes,6);
     assert.equal(ctl.submit({title:'Fixed',design:'Check redo settings',mode:'fixed',maxRedoes:6}).maxRedoes,6);
     assert.throws(()=>ctl.configureDispatch({maxRedoes:-1}),/预算/);
+  } finally {ctl.close();}
+});
+
+test('Designer names are resolved by stable session ID and refresh across design revisions',()=>{
+  const id='01a26943-ec4c-76d2-9843-464a162881b0';
+  const other='11a26943-ec4c-76d2-9843-464a162881b0';
+  const titles=new Map([[id,'First title'],[other,'Other thread']]);
+  const ctl=openController(':memory:',()=>{}, {designerTitles:titles});
+  try {
+    const first=ctl.submit({title:'Design title',design:'Draft'});
+    const bound=ctl.bindDesigner(first.id,id);
+    assert.equal(bound.designerName,'First title');
+    const second=ctl.submit({title:'Updated design title',design:'Next',previousId:first.id});
+    assert.equal(second.designerThreadId,id);
+    assert.throws(()=>ctl.bindDesigner(second.id,other),/已绑定/);
+    titles.set(id,'Latest title');
+    ctl.syncDesignerNames();
+    assert.equal(ctl.get(first.id).designerName,'Latest title');
+    assert.equal(ctl.get(second.id).designerName,'Latest title');
+    assert.equal(ctl.get(second.id).title,'Updated design title');
   } finally {ctl.close();}
 });
