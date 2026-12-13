@@ -8,6 +8,7 @@ export const plannerContract = [
   'Each task requires nonblank strings: id (up to ' + planLimits.id + ', lowercase ASCII letters, digits and hyphens only), title (up to ' + planLimits.title +
     '), instruction (up to ' + planLimits.instruction + '), criteria (up to ' + planLimits.criteria + '). IDs must be unique.',
   'deps is optional. If present, it must be an array of distinct IDs from this plan. Dependencies must be acyclic. Do not generate an audit task or use "audit" as an ID; the Controller adds the final human Audit.',
+  'The optional output field selects report, candidate, or both. Use candidate and both only when automatic code candidate execution is enabled.',
   'Use needsDesign (up to ' + planLimits.needsDesign + ' characters) when required design choices are missing. If a plan would exceed the task limit, group related work or request a narrower design.',
 ].join(' ');
 

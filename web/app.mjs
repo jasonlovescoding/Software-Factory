@@ -2,7 +2,7 @@ import { countRequests, modelRequests, summarizeUsage, observedColumns } from '.
 const $ = id => document.getElementById(id);
 const states = {
   planning:'规划中', executing:'执行中', waiting:'等待恢复', needs_design:'待重新设计', audit:'待人工验收',
-  awaiting_candidate:'待登记候选', done:'已完成', superseded:'已替换', ready:'就绪', blocked:'等待依赖', acting:'执行中',
+  awaiting_candidate:'待登记候选', merge_queued:'合入排队', merge_deferred:'已退出合入队列', integration_conflict:'集成返工', merge_blocked:'合入受阻', awaiting_merge:'待确认合入', closing:'收尾待完成', done:'已完成', superseded:'已替换', ready:'就绪', blocked:'等待依赖', acting:'执行中',
   submitted:'待审查', reviewing:'审查中', accepted:'已通过', failed:'任务失败',
 };
 let catalog, ticketOrder = [];
@@ -281,8 +281,13 @@ function showTask(task, run) {
   } else {
     taskModels(panel,task,run);
     taskUsage(panel,task,run);
-    detail(panel,'工单',task.instruction);
-    detail(panel,'验收标准',task.criteria);
+    const plan=run.plans.find(item=>item.tasks.includes(task));
+    if (task.workOrder && plan) {
+      documentArtifact(panel,task.workOrder.name,task.workOrder.markdown,run.id+'/'+plan.rev+'/'+task.workOrder.name);
+    } else {
+      detail(panel,'工单',task.instruction);
+      detail(panel,'验收标准',task.criteria);
+    }
     if (task.candidateArtifact) {
       const artifact=task.candidateArtifact;
       detail(panel,'Actor Git 候选 · '+artifact.revision.slice(0,12),
@@ -291,11 +296,23 @@ function showTask(task, run) {
     const review=latestCriticReview(task);
     if (review) detail(panel,'最新独立评审',review).open=true;
     if (task.report) detail(panel,'结果报告',task.report).open = true;
-    if (task.postMortem) detail(panel,'失败复盘与历史评审',task.postMortem);
+    if (task.postMortem && plan) {
+      const name='post-mortem-task-'+task.id+'.md';
+      documentArtifact(panel,name,task.postMortem,run.id+'/'+plan.rev+'/'+name);
+    } else if (task.postMortem) detail(panel,'失败复盘与历史评审',task.postMortem);
     for (const attempt of task.attempts) {
       const log = [attempt.model && [attempt.model,attempt.effort].filter(Boolean).join(' · '),attempt.routingReason,attempt.delegation && ('子任务 '+attempt.delegation.ticket+' · '+attempt.delegation.status+' · '+attempt.delegation.reason+(attempt.delegation.error?' · '+attempt.delegation.error:'')),requestLabel(attempt.request),requestLabel(attempt.delegation?.request,'子任务'),
-        requestLabel(attempt.delegation?.continuationRequest,'续答'),attempt.delegation?.diagnostic?.code,attempt.status, attempt.reason, attempt.diagnostic?.code, attempt.error, attempt.usage && JSON.stringify(attempt.usage)].filter(Boolean).join('\n');
+        requestLabel(attempt.delegation?.continuationRequest,'续答'),attempt.delegation?.diagnostic?.code,attempt.status, attempt.reason, attempt.diagnostic?.code, attempt.error,
+        attempt.referenceError,attempt.usage && JSON.stringify(attempt.usage)].filter(Boolean).join('\n');
       detail(panel,attempt.phase + ' · ' + attempt.provider+' · 调度 rev '+(attempt.dispatchRev ?? 1),log).open=Boolean(attempt.diagnostic);
+      for(const reference of attempt.references ?? []) {
+        if(reference.kind==='image') {
+          const link=add(panel,'a',reference.path+' · '+reference.revision.slice(0,12));
+          link.href='/api/evidence/'+run.id+'/'+attempt.id+'/'+reference.sha256;
+          link.target='_blank';
+          link.rel='noopener';
+        } else detail(panel,reference.path+(reference.start ? ':'+reference.start+'–'+reference.end : ''),reference.excerpt);
+      }
     }
   }
   $('detail').showModal();
@@ -306,7 +323,9 @@ function drawGraph(parent, run, plan) {
   const board = add(scroller,'div','','board');
   const canvas = add(board,'canvas','');
   canvas.setAttribute('aria-hidden','true');
-  const auditState = ['awaiting_candidate','audit','done'].includes(run.state) && plan === run.plans.at(-1) ? run.state : 'blocked';
+  const currentPlan=plan===run.plans.at(-1);
+  const auditState=currentPlan && run.audit?.accepted ? 'accepted' :
+    currentPlan && ['awaiting_candidate','audit'].includes(run.state) ? run.state : 'blocked';
   const tasks = [...plan.tasks, { id:'audit', title:'最终 Audit', deps:plan.auditDeps, state:auditState }];
   const byId = new Map(tasks.map(task => [task.id,task]));
   const depth = new Map(), cards = new Map();
@@ -444,15 +463,40 @@ function render() {
     add(inbox,'p','核对交付产物与成功标准，记录本轮结论。');
     action(inbox,'记录终验',()=>showAudit(run),true);
     if (run.delivery==='candidate' && !run.candidateExecution) action(inbox,'更新候选',()=>showCandidate(run));
+  } else if (['merge_queued','merge_blocked','merge_deferred','integration_conflict'].includes(run.state)) {
+    add(inbox,'h3',states[run.state]);
+    if(run.closeout?.target?.conflicts) detail(inbox,'冲突文件',run.closeout.target.conflicts.join('\n'));
+    const repair=run.closeout?.repair;
+    if (repair?.report) detail(inbox,'集成修复报告',repair.report);
+    if (repair?.attempts.length) detail(inbox,'集成派工与评审',repair.attempts.map(attempt=>
+      [attempt.phase,attempt.status,attempt.reason ?? attempt.error].filter(Boolean).join(' · ')).join('\n'));
+    if(['merge_blocked','merge_deferred'].includes(run.state)) action(inbox,'重新准备集成',async()=>{
+      try { await api('prepare-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
+    });
+  } else if (['awaiting_merge','closing'].includes(run.state)) {
+    add(inbox,'h3',run.state==='awaiting_merge' ? '确认合入' : '收尾待完成');
+    if (run.closeout.target) add(inbox,'p',run.closeout.target.branch+' ← '+run.closeout.target.revision);
+    if(run.closeout.target?.checks?.length) detail(inbox,'本地回归结果',
+      run.closeout.target.checks.map(check=>check.name+' · 退出码 '+check.exitCode).join('\n'));
+    action(inbox,run.state==='awaiting_merge' ? '确认合入' : '继续收尾',async()=>{
+      try { await api('confirm-merge',{id:run.id,planRev:run.audit.planRev,revision:run.closeout.target?.revision}); await refresh(true); }
+      catch(error) { showError(error); }
+    },true);
+    if(run.state==='awaiting_merge') action(inbox,'重新检查集成候选',async()=>{
+      try { await api('prepare-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
+    });
   } else if (run.state==='waiting') {
     action(inbox,'恢复运行',async()=>{
       try { await api('resume',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
     });
   } else if (run.state!=='needs_design') add(inbox,'p','当前无需人工处理。');
+  if(['merge_queued','merge_blocked','awaiting_merge'].includes(run.state)) action(inbox,'退出合入队列',async()=>{
+    try { await api('defer-merge',{id:run.id}); await refresh(true); } catch(error) { showError(error); }
+  });
   if (!handoff && !run.archivedAt && run.mode==='live' && ['planning','executing','waiting','needs_design'].includes(run.state)) {
     action(inbox,'调整后续派工',()=>showRunDispatch(run));
   }
-  if (!handoff && !run.archivedAt && !runs.some(item=>item.previousId===run.id)) action(inbox,'提交新版设计',()=>showSubmission(run));
+  if (!handoff && !run.archivedAt && run.state!=='closing' && !runs.some(item=>item.previousId===run.id)) action(inbox,'提交新版设计',()=>showSubmission(run));
   if (run.notice && !handoff) add(inbox,'p',run.notice,'notice');
   const documents=add(content,'section','','panel documents');
   add(documents,'h2','版本与产物');
@@ -461,6 +505,11 @@ function render() {
     detail(documents,'调度 rev '+revision.rev+(revision.rev===dispatchRev(run)?' · 当前':''),when+dispatchSummary(revision));
   }
   if (run.audit) detail(documents,'Audit 记录',run.audit.note);
+  if (run.closeout?.archive) {
+    detail(documents,'归档回执',[run.closeout.archive.path,'SHA-256 '+run.closeout.archive.sha256,
+      ...(run.closeout.mergedRevision ? ['合入 '+run.closeout.mergedRevision] : []),
+      ...(run.closeout.retained ?? []).map(item=>'保留 '+item.taskId+' · '+item.path)].join('\n'));
+  }
   if (run.candidate) detail(documents,'已登记候选 · '+run.candidate.revision.slice(0,12),
     [run.candidate.branch,run.candidate.revision,run.candidate.evidence,...run.candidate.changes].join('\n')).open=true;
   documentArtifact(documents,'design.md',run.design,run.id+'/design.md');

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { existsSync, readFileSync } from 'node:fs';
 import { codexExecArgs } from '../src/codex-exec.mjs';
 import { runCodex } from '../src/runners.mjs';
 import { openController } from '../src/controller.mjs';
@@ -11,6 +12,21 @@ const report = [
   {type:'turn.completed',usage:{}},
 ];
 const outcome = (events,stderr='',code=0)=>({stdout:events.map(x=>JSON.stringify(x)).join('\n'),stderr,code});
+
+test('Planner receives verified attachment bytes in the isolated Codex invocation',async()=>{
+  const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXCcAAAAASUVORK5CYII=','base64');
+  let photo;
+  await runCodex('gpt-6.2-sol','planner','replan',undefined,{
+    images:[{bytes,extension:'.png'}],
+    command:async args=>{
+      assert.deepEqual(args.slice(-2),['--','-']);
+      photo=args.find(arg=>arg.startsWith('--image=')).slice('--image='.length);
+      assert.deepEqual(readFileSync(photo),bytes);
+      return outcome(report);
+    },
+  });
+  assert.equal(existsSync(photo),false);
+});
 
 test('explicit Windows write sandbox, unchanged report mode, no escalation arguments',()=>{
   const args=codexExecArgs('gpt-6.2-sol','actor','medium',{write:true,platform:'win32'});

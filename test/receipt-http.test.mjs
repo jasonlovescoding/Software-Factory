@@ -47,6 +47,20 @@ test('Critic receives only the operator receipt for the current task, plan, desi
   } finally {ctl.close();rmSync(dir,{recursive:true,force:true});}
 });
 
+test('HTTP distinguishes explicit truncation from invalid JSON at the completion cap',async()=>{
+  let finish;
+  const runner=createRunners({fetcher:async(_url,request)=>{
+    const cap=JSON.parse(request.body).max_tokens;
+    return Response.json({usage:{completion_tokens:cap},choices:[{finish_reason:finish,message:{content:'{"edits":['}}]});
+  }});
+  runner.configure('deepseek',{key:'synthetic-key'});
+  for (const [value,code] of [['length','http-output-truncated'],['stop','http-output-cap-invalid-json']]) {
+    finish=value;
+    await assert.rejects(runner.run('actor',{},'deepseek'),error=>
+      error.diagnostic.code===code && error.request.finishReason===value && error.usage.completion_tokens===2300);
+  }
+});
+
 test('HTTP failures retain distinct cause, observed status, latency and available usage',async()=>{
   const modes=['connect','timeout','response-timeout','status','invalid-output','success'];
   let mode;

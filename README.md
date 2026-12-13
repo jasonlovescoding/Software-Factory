@@ -43,7 +43,19 @@
 
 Controller 为通过内置检查的实际变更创建 Git 提交，把提交、变更、检查结果和当前派发回执交给独立 Critic。返工由 Controller 再次派 Actor。终验确认同一个提交，Designer 提供设计裁决和最终验收。耗尽返工且分支还有未获接受的候选时，保留分支和证据，停在待裁决。自动模式禁止以人工登记替代 Actor 回执。
 
-仅配置工作区的旧实例保留原有手动候选记录和兼容入口。报告模式维持原流程。所有候选留在本机 worktree，合并与部署需单独操作。
+仅配置工作区的旧实例保留原有手动候选兼容入口。
+
+### 受控 DAG 与本地合入
+
+为隔离实例同时配置 `FACTORY_CANDIDATE_WORKSPACE`、`FACTORY_CANDIDATE_PROFILE` 和 `FACTORY_MAIN_WORKSPACE`。候选工作区检出专用 Feature 分支，目标工作区检出同仓库的主分支。使用独立 `FACTORY_DB` 和 `FACTORY_PORT`。关闭该实例前保留数据库旁的 `feature-artifacts`，以便重试和查阅归档。
+
+Controller 按计划版本生成 `orchestration.md` 和每张 `task-<id>.md`。任务声明 `report`、`candidate` 或 `both`，依赖只能读取已验收的上游产物。代码任务各用一个 Controller 创建的 worktree，当前按 Feature 串行推进。Actor 递交编辑和报告，Critic 验收具体产物。只有 Critic 通过的候选能快进到 Feature 分支。失败回合与复盘保留在运行记录。
+
+「记录终验」冻结候选 SHA 并加入本地合入队列。同一仓库的多个实例共用 Git common 目录下的 `factory-merge-queue.sqlite`。到队首后，Controller 按当前主分支生成集成候选。无冲突时自动准备提交，有受支持的文本冲突时自动派发 Actor，再由 Critic 验收已通过回归的集成提交。最终需要在「确认合入」批准精确的集成 SHA。候选过期时重新准备，受阻的 Feature 可以先退出队列。
+
+把 `FACTORY_INTEGRATION_REGRESSION` 设为本地 JSON 配置文件路径。配置包含 Codex CLI 的绝对路径 `codex`，以及 `checks` 数组。每项登记 `name`、仓库相对 `.mjs` 脚本 `path` 和脚本的 `sha256`。Controller 在 Windows MXC 中对精确集成 SHA 运行这些固定脚本。需要重新集成时必须有回归配置。涉及文件白名单以外、删除或二进制内容的冲突可能需要人工处理。
+
+Controller 校验压缩归档后才回收安全的 task 和集成 worktree。纯报告 Feature 验收后直接归档。Actor 和 Critic 可用 `references` 引用已登记提交里的文本片段、图片或本次评审的浏览器证据。Planner 直接收到限长文本片段，Codex CLI 最多附加两张已校验的图片。归档保留引用、哈希和引用的图像。
 
 ## 运行
 

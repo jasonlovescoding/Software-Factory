@@ -1,7 +1,7 @@
 import { codexExecArgs, codexExecutionDiagnostic } from './codex-exec.mjs';
 import { plannerContract } from './plan-contract.mjs';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -43,7 +43,9 @@ function promptFor(phase, context) {
   const shape = context.helperInstruction ? '{"report":"A concise evidence-backed answer to helperInstruction"}' : {
     planner: '{"plan":"Markdown","tasks":[{"id":"review","title":"Review evidence","instruction":"...","criteria":"...","deps":[]}]} or {"needsDesign":"why"}',
     actor: context.candidate?.editable
-      ? '{"report":"Explain changes","edits":[{"path":"exact approved path","content":"complete new file text"}]}'
+      ? context.candidate.editMode==='anchor'
+        ? '{"report":"Explain changes","edits":[{"path":"exact approved path","baseSha256":"copy sha256 from editable file","before":"short exact existing snippet, unique in the file","after":"replacement snippet"}]}. Use at most one edit per file and 4096 UTF-8 bytes total across all before/after fields. Copy the snippet verbatim. Do not return full file text.'
+        : '{"report":"Explain changes","edits":[{"path":"exact approved path","content":"complete new file text"}]}'
       : '{"report":"Markdown with evidence"}',
     critic: '{"accepted":true|false|null,"reason":"criterion by criterion evidence","failure":{"kind":"actor_capability|review_capability|evidence_missing|instruction_unclear|other","criterion":"stable criterion label"} (optional)}',
   }[phase];
@@ -58,11 +60,14 @@ function promptFor(phase, context) {
   return [
     context.helperInstruction ? 'You are a research assistant for a single delegated request. Focus only on helperInstruction.' : phase === 'planner' ? skills.plan + '\n' + skills.orchestrate : skills[phase],
     'Do not use tools or inspect the filesystem. Use only the supplied evidence.',
+    ['actor','critic'].includes(phase) && !context.helperInstruction
+      ? 'Optional references array: up to four entries {path, start, end, revision?}. Cite up to 40 lines per text reference; omit start/end for images. Omit revision for this task candidate or specify an exact supplied upstream SHA. If the supplied Critic context has browser evidence, you may cite {artifact:"browser-screenshot"} or {artifact:"browser-receipt"}.'
+      : '',
     phase==='planner' && context.candidate?.mode==='automatic'
-      ? 'Plan a small code change for the registered candidate.files. Each task must change at least one allowed file. If a needed path is outside the scope, return needsDesign rather than a report-only task.'
+      ? 'Set task.output to report, candidate, or both. At least one task must produce a code candidate within candidate.files. Make each task instruction and acceptance criteria self-contained and use deps for accepted upstream artifacts. Return needsDesign if a needed edit is outside that scope.'
       : '',
     !context.helperInstruction && context.candidate?.editable
-      ? 'Propose full-text replacements for changed files from candidate.editable. Use exact allowed paths, include only changed files, and keep within the response limit. The Controller alone writes and tests the resulting candidate. Do not claim that tests ran.'
+      ? 'Follow the frozen workOrder and match the edit format shown below. The Controller alone writes and tests the resulting candidate.'
       : '',
     !context.helperInstruction && context.candidate?.artifact
       ? 'Review the actual Controller-created Git diff and validation checks in candidate.artifact. Cite the exact defect or acceptance evidence.'
@@ -143,12 +148,23 @@ function codexMetrics(prompt,started,result,events,answer) {
     toolItems,outputChars:typeof answer?.item?.text==='string'?answer.item.text.length:undefined};
 }
 
-export async function runCodex(model, phase, prompt, effort, { workspace, write=false, timeout, command=cliCommand }={}) {
+export async function runCodex(model, phase, prompt, effort, { workspace, write=false, timeout, images=[], command=cliCommand }={}) {
   if (write && (!workspace || phase!=='actor')) throw new Error('候选写入仅允许指定工作区的 Actor 执行');
   const started=performance.now();
   const cwd = workspace ?? mkdtempSync(join(tmpdir(), 'software-factory-codex-'));
   try {
-    const result = await command(codexExecArgs(model, phase, effort, {write}), {cwd,prompt,timeout});
+    const args=codexExecArgs(model,phase,effort,{write});
+    if(images.length) {
+      if(workspace || phase!=='planner') throw new Error('只有 Planner 的隔离调用支持附加复盘图片');
+      const flags=images.map(({bytes,extension},index)=>{
+        if(!['.png','.jpg','.jpeg','.webp'].includes(extension)) throw new Error('不支持的回顾图片');
+        const file=join(cwd,'review-image-'+(index+1)+extension);
+        writeFileSync(file,bytes,{flag:'wx'});
+        return '--image='+file;
+      });
+      args.splice(-1,0,...flags,'--');
+    }
+    const result = await command(args, {cwd,prompt,timeout});
     const events = result.stdout.split(/\r?\n/).flatMap(line => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });
@@ -201,8 +217,19 @@ async function runHttp(provider, config, prompt, fetcher, timeoutMs) {
   const answer=data?.choices?.[0]?.message?.content;
   const request={...stats(response.status),outputChars:typeof answer==='string'?answer.length:undefined,
     finishReason:['stop','length','tool_calls','content_filter','error'].includes(finish)?finish:undefined};
+  const atCap=(usage.completion_tokens ?? usage.output_tokens ?? 0)>=body.max_tokens;
+  if (finish==='length') {
+    const message='模型响应因输出上限提前结束（finish_reason=length，配置上限 '+body.max_tokens+' tokens）';
+    throw Object.assign(new Error(message),{diagnostic:{code:'http-output-truncated',message},usage,request});
+  }
   try { return {...withUsage(answer,usage),request}; }
-  catch (error) { throw Object.assign(error,{diagnostic:{code:'http-invalid-output',message:error.message},request}); }
+  catch (error) {
+    if (atCap) {
+      const message='模型 JSON 无效，输出已达到配置上限 '+body.max_tokens+' tokens，可能被截断';
+      throw Object.assign(new Error(message),{diagnostic:{code:'http-output-cap-invalid-json',message},usage,request});
+    }
+    throw Object.assign(error,{diagnostic:{code:'http-invalid-output',message:error.message},request});
+  }
 }
 
 export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
@@ -225,10 +252,19 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
     if (id === 'fixed') return fixedRunner(phase, context);
     if (!available(id)) throw new Error('连接尚未配置');
     const config = get(id);
+    const images=[];
+    if(phase==='planner' && config.type==='cli' && context.loadImage) {
+      for(const failure of context.failures ?? []) for(const ref of failure.references ?? []) {
+        if(ref.kind==='image' && images.length<2 && !images.some(item=>item.sha256===ref.sha256)) {
+          images.push({...context.loadImage(ref),sha256:ref.sha256});
+          ref.attachment=images.length;
+        }
+      }
+    }
     const prompt = promptFor(phase, context);
     const profile = context.modelProfile;
     const model = profile?.model || config.model;
-    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs);
+    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs);
   };
   run.available = available;
   return {

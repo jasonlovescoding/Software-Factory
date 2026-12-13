@@ -23,6 +23,12 @@ export function captureCandidateBase(path) {
   return {path,branch,baseline};
 }
 
+export function captureEvidenceBase(path) {
+  const baseline=git(path,'rev-parse','HEAD');
+  if (!sha.test(baseline)) throw new Error('证据基线必须是完整提交 SHA');
+  return {path,baseline};
+}
+
 export function verifyCandidate(path, base, revision) {
   if (base.path!==path) throw new Error('候选工作区与设计登记的工作区不一致');
   if (typeof revision!=='string' || !sha.test(revision)) throw new Error('请输入完整的 Git 提交 SHA');

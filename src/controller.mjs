@@ -1,6 +1,8 @@
 import startupDefaults from '../config/dispatch-defaults.json' with { type: 'json' };
+import { latestTaskReview, postMortemFilename, taskWorkOrder } from './task-artifacts.mjs';
+import { registerReferences, reviewReferences, readRegisteredImage } from './report-evidence.mjs';
 import { planLimits, plannerStructure } from './plan-contract.mjs';
-import { captureCandidateBase, verifyCandidate, candidateHandoffReceipt } from './candidate.mjs';
+import { captureCandidateBase, captureEvidenceBase, verifyCandidate, candidateHandoffReceipt } from './candidate.mjs';
 import catalog from '../config/models.json' with { type: 'json' };
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -66,7 +68,7 @@ function dispatchPolicy(input = {}) {
   };
 }
 
-function parsePlan(result, rev) {
+function parsePlan(result, rev, run) {
   if (!result || !Object.hasOwn(result,'tasks')) throw new Error('缺少顶层 tasks');
   if (!Array.isArray(result.tasks)) throw new Error('顶层 tasks 必须是数组');
   if (!result.tasks.length) throw new Error('顶层 tasks 是空数组');
@@ -92,7 +94,9 @@ function parsePlan(result, rev) {
           typeof choice.reason !== 'string' || !choice.reason.trim() || choice.reason.length>500) continue;
       routing[phase] = {ticket:choice.ticket.trim(),reason:choice.reason.trim()};
     }
-    tasks.set(id, { id, title, instruction, criteria, deps, routing:Object.keys(routing).length ? routing : undefined, state: 'ready', redoes: 0, attempts: [] });
+    const output=item.output ?? (run.candidateExecution ? 'candidate' : 'report');
+    if (!['candidate','report','both'].includes(output) || (output!=='report' && !run.candidateExecution)) throw new Error('任务交付类型与 Feature 能力不匹配');
+    tasks.set(id, { id, title, instruction, criteria, deps, output, routing:Object.keys(routing).length ? routing : undefined, state: 'ready', redoes: 0, attempts: [] });
   }
   const path = new Set(), visited = new Set();
   function visit(id) {
@@ -108,10 +112,13 @@ function parsePlan(result, rev) {
   const graph = [...tasks.values()];
   const consumed = new Set(graph.flatMap(task => task.deps));
   const auditDeps = graph.filter(task => !consumed.has(task.id)).map(task => task.id);
-  const spec = graph.map(({id, title, instruction, criteria, deps, routing}) => ({id, title, instruction, criteria, deps, routing, output: 'report'}));
+  if (run.candidateExecution && graph.every(task=>task.output==='report')) throw new Error('代码 Feature 至少需要一项候选交付');
+  for(const task of graph) task.workOrder=taskWorkOrder(run,{rev},task);
+  const spec = graph.map(({id, title, instruction, criteria, deps, routing, output}) => ({id, title, instruction, criteria, deps, routing, output}));
   spec.push({ id: 'audit', title: '人工终验', deps: auditDeps, output: 'audit' });
   const orchestration = '# Orchestration\n\n' + spec.map(item =>
-    '- ' + item.id + ' · ' + item.title + ' · 依赖 ' + (item.deps.join(', ') || '无')
+    '- ' + (item.output==='audit' ? item.id : '[task-'+item.id+'.md](task-'+item.id+'.md)') +
+    ' · ' + item.title + ' · 依赖 ' + (item.deps.join(', ') || '无')
   ).join('\n') + '\n\n```json\n' + JSON.stringify({ schemaVersion: 1, tasks: spec }, null, 2) + '\n```\n';
   return { rev, markdown, orchestration, tasks: graph, auditDeps };
 }
@@ -120,8 +127,9 @@ function event(run, message) {
   run.events.push({ at: new Date().toISOString(), message });
 }
 
-export function openController(filename, runner, { concurrency = 2, candidateWorkspace, candidateExecutor, applyStartupDefaults = false } = {}) {
+export function openController(filename, runner, { concurrency = 2, candidateWorkspace, candidateExecutor, browserVerifier, lifecycle, applyStartupDefaults = false } = {}) {
   // One Controller process owns the database. All in-flight operations are report-only.
+  if (browserVerifier && !candidateExecutor) throw new Error('浏览器验收需要自动候选执行器');
   if (candidateExecutor && candidateExecutor.workspace!==candidateWorkspace) throw new Error('候选执行器与实例工作区不匹配');
   const db = new DatabaseSync(filename);
   db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
@@ -199,6 +207,16 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     }
     save(run);
   }
+  for(const run of list().filter(run=>run.state==='integration_conflict')) {
+    const repair=run.closeout?.repair;
+    if(!recoverState[repair?.state]) continue;
+    repair.attempts.at(-1).status='interrupted';
+    if(repair.state==='acting' && repair.artifact && repair.artifact.revision!==repair.integrated?.repairRevision) {
+      run.state='merge_blocked';
+      run.notice='集成检查中断，可对已有修复重新验证';
+    } else repair.state=recoverState[repair.state];
+    save(run);
+  }
 
   function roleChoices(run, phase) {
     if (!run.ticketOrder) return [];
@@ -266,7 +284,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   }
 
   function limitScope(run, phase, task, additional = 1, sharedAdditional = additional) {
-    const attempts = phase==='planner' ? run.plannerAttempts : run.plans.flatMap(plan=>plan.tasks.flatMap(item=>item.attempts)).filter(item=>item.phase===phase);
+    const attempts = phase==='planner' ? run.plannerAttempts :
+      [...run.plans.flatMap(plan=>plan.tasks.flatMap(item=>item.attempts)),...(run.closeout?.repair?.attempts ?? [])].filter(item=>item.phase===phase);
     const count = items => items.reduce((sum,item)=>sum+1+(item.delegation?.calls ?? 0),0);
     if (run.calls+sharedAdditional>run.maxCalls) return 'Feature';
     if (count(attempts)+additional>(run.policy?.roles[phase].maxCalls ?? Infinity)) return phase;
@@ -348,29 +367,61 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       modelProfile: job.profile, choices:roleChoices(start,job.phase).filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label})), title: start.title, design: start.design, evidence: start.evidence, planRev: job.planRev,
       routingOptions:job.phase==='planner' ? Object.fromEntries(['actor','critic'].map(phase=>[phase,roleChoices(start,phase)
         .filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label}))])) : undefined,
-      task, upstream: task?.deps.map(id => {
+      task, workOrder:task?.workOrder, reviewArtifact:job.phase==='actor' && task ? latestTaskReview(task) : undefined,
+      evidenceRevision:task ? start.evidenceBase?.baseline : undefined,
+      upstream: task?.deps.map(id => {
         const upstream = plan.tasks.find(item => item.id === id);
-        return { id, report: upstream.report };
+        return { id, report: upstream.report, revision:upstream.candidateArtifact?.revision };
       }),
       failures: job.phase === 'planner' ? plan?.tasks.filter(item => item.postMortem)
-        .map(({id, postMortem}) => ({id, postMortem})) : undefined,
+        .map(item => ({
+          id:item.id,artifact:postMortemFilename(item.id),planRev:plan.rev,designRev:start.designRev,postMortem:item.postMortem,
+          references:reviewReferences(item).map(ref=>({...ref,...(ref.kind==='image' ? {
+            url:'/api/evidence/'+start.id+'/'+ref.source+'/'+ref.sha256,
+          } : {})})),
+        })) : undefined,
     };
+    if(context.failures) context.loadImage=ref=>readImage(start,ref);
+    if (task && start.lifecycle) {
+      delete context.design;
+      delete context.evidence;
+      context.choices=[];
+    }
     let output, error, delegated=false, checkout;
+    let taskExecutor=candidateExecutor;
     try {
+      if (start.lifecycle && lifecycle?.fingerprint!==start.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
       if (start.candidateExecution) {
-        if (!candidateExecutor || start.candidateExecution!==candidateExecutor.fingerprint) throw new Error('原候选执行 profile 未启用');
+        if (!candidateExecutor || start.candidateExecution!==candidateExecutor.fingerprint || start.browserProfile!==browserVerifier?.fingerprint) throw new Error('原候选执行 profile 未启用');
         context.choices=[];
         if(job.phase==='planner') {
           context.candidate={mode:'automatic',files:candidateExecutor.files};
-        } else if(job.phase==='actor') {
-          checkout=candidateExecutor.input(start.candidateBase,start.candidateHead);
-          context.candidate={editable:checkout.editable,head:checkout.head};
-        } else {
+        } else if(task.output!=='report' && job.phase==='actor') {
+          if (start.lifecycle) {
+            task.checkout=lifecycle.taskCheckout(start,plan,task);
+            save(start);
+            taskExecutor=candidateExecutor.inWorkspace(task.checkout.path);
+          }
+          const head=task.checkout ? (task.candidateArtifact?.revision ?? task.checkout.baseline) : start.candidateHead;
+          checkout=taskExecutor.input(task.checkout ?? start.candidateBase,head);
+          context.candidate={editable:checkout.editable,head:checkout.head,editMode:taskExecutor.editMode};
+        } else if(task.output!=='report') {
           const artifact=reviewedCandidate(start,plan,task);
-          context.candidate={artifact:candidateExecutor.evidence(start.candidateBase,artifact)};
+          if(task.checkout) taskExecutor=candidateExecutor.inWorkspace(task.checkout.path);
+          const browser=await browserVerifier?.verify(artifact,job.attempt);
+          context.candidate={artifact:{...taskExecutor.evidence(task.checkout ?? start.candidateBase,artifact),browser}};
+          if (browser) {
+            const live=get(job.id);
+            if (live.state!=='executing' || live.plans.at(-1)?.rev!==job.planRev) throw new Error('浏览器取证后该派工已失效');
+            const current=live.plans.at(-1).tasks.find(item=>item.id===job.taskId)?.attempts.at(-1);
+            if(current?.id!==job.attempt) throw new Error('浏览器证据对应的派工已变化');
+            current.browser=browser;
+            save(live);
+          }
         }
       }
       output = await runner(job.phase, context, job.provider);
+      if (task && start.lifecycle && output?.delegate) throw new Error('受控工单只允许提交本工单产物或独立评审');
       if (output.delegate && start.ticketOrder && !start.candidateExecution) {
         delegated=true;
         output = await delegate(job,context,output.delegate,output.usage,output.request);
@@ -401,12 +452,13 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     if (job.phase === 'planner') run.plannerInFlight = null;
     try {
       if (error) throw error;
+      if (job.phase!=='actor' && output?.edits!==undefined) throw new Error('只有 Actor 可提交代码编辑');
       if (job.phase === 'planner') {
         if (output && Object.hasOwn(output,'needsDesign')) {
           run.state = 'needs_design';
           run.notice = required(output.needsDesign, '设计变更请求', planLimits.needsDesign);
         } else {
-          run.plans.push(parsePlan(output, job.planRev + 1));
+          run.plans.push(parsePlan(output, job.planRev + 1,run));
           run.state = 'executing';
           run.notice = '';
           event(run, '激活计划 rev ' + (job.planRev + 1));
@@ -414,17 +466,21 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       } else if (job.phase === 'actor') {
         const report=required(output.report,'任务报告');
         if (checkout) {
-          const result=candidateExecutor.apply(checkout,output.edits,currentTask.id);
+          const result=taskExecutor.apply(checkout,output.edits,currentTask.id);
           const artifact={...result,runId:run.id,designRev:run.designRev,planRev:current.rev,taskId:currentTask.id,attemptId:attempt.id};
           currentTask.candidateArtifact=artifact;
           currentTask.revision=attempt.revision=artifact.revision;
-          run.candidateHead=artifact.revision;
+          if (!run.lifecycle) run.candidateHead=artifact.revision;
+        } else if (output.edits!==undefined) {
+          throw new Error('当前工单不允许代码编辑');
           event(run,currentTask.id+' · Actor 候选 '+artifact.revision.slice(0,12)+' 已通过预登记检查');
         }
+        captureReferences(run,current,currentTask,attempt,output.references,currentTask.candidateArtifact?.revision);
         currentTask.report=attempt.report=report;
         currentTask.state='submitted';
       } else {
         const reason=required(output.reason,'审查意见',4000);
+        captureReferences(run,current,currentTask,attempt,output.references,context.candidate?.artifact?.revision);
         const failure=reviewFailure(output.failure,reason);
         if (typeof output.accepted!=='boolean' && !(output.accepted===null && failure?.kind==='review_capability')) {
           throw new Error('独立评审必须给出明确结论，或按协议说明无法判断的能力缺口');
@@ -434,11 +490,15 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         attempt.failure=failure;
         currentTask.feedback=reason;
         if (output.accepted===true) {
-          if (run.candidateExecution && reviewedCandidate(run,current,currentTask).revision!==context.candidate?.artifact?.revision) {
+          if (run.candidateExecution && currentTask.output!=='report' && reviewedCandidate(run,current,currentTask).revision!==context.candidate?.artifact?.revision) {
             throw new Error('独立评审对应的候选已变化');
           }
           if (context.candidate?.artifact) {
             attempt.reviewedRevision=context.candidate.artifact.revision;
+            if (run.lifecycle) {
+              if (lifecycle?.fingerprint!==run.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
+              run.candidateHead=lifecycle.integrate({...run.candidateBase,baseline:run.candidateHead},attempt.reviewedRevision);
+            }
             run.acceptedCandidateHead=attempt.reviewedRevision;
           }
           currentTask.state='accepted';
@@ -462,11 +522,15 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           } else {
             currentTask.state = 'failed';
             const previousReviews = currentTask.attempts.filter(item => item !== attempt && item.phase === 'critic' && item.reason);
+            const refs=[...(attempt.references ?? []),...(currentTask.attempts.findLast(item=>item.phase==='actor' && item.status==='finished')?.references ?? [])];
             currentTask.postMortem = '# 失败分析\n\n' + currentTask.title +
               '\n\n## 最新独立评审\n' + reason +
               (previousReviews.length ? '\n\n## 历史评审\n' + previousReviews.map(item => '- ' + item.reason).join('\n') : '') +
-              '\n\n## 最后一次产物\n' + currentTask.report;
-            event(run, currentTask.id + ' · 已生成 post-mortem.md');
+              '\n\n## 最后一次产物\n' + currentTask.report +
+              (refs.length ? '\n\n## 已核对的引用\n'+refs.map(ref=>
+                '- '+ref.revision+' '+ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : '')+' · SHA-256 '+ref.sha256).join('\n') : '') +
+              (attempt.referenceError ? '\n\n## 未能登记的引用\n'+attempt.referenceError : '');
+            event(run, currentTask.id + ' · 已生成 '+postMortemFilename(currentTask.id));
           }
         }
       }
@@ -507,6 +571,16 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     if (capacity <= 0) return 0;
     const jobs = [];
     for (const run of list().reverse()) {
+        if (jobs.length>=capacity) break;
+        if (run.state==='merge_queued' && run.lifecycle===lifecycle?.fingerprint) prepareCloseout(run);
+        if (run.state==='integration_conflict' && run.lifecycle===lifecycle?.fingerprint && ![...inFlight.values()].includes(run.id)) {
+          const repair=run.closeout.repair;
+          const phase=repair.state==='ready' ? 'actor' : repair.state==='submitted' ? 'critic' : undefined;
+          if (phase) {
+            const job=claim(run,phase,repair);
+            if (job) jobs.push({...job,integration:true});
+          }
+        }
         if (!ACTIVE.has(run.state) || jobs.length >= capacity) continue;
         const plan = run.plans.at(-1);
         if (run.state === 'executing') {
@@ -514,8 +588,9 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
             if (run.candidateExecution) {
               try {
                 if (!candidateExecutor || run.candidateExecution!==candidateExecutor.fingerprint) throw new Error('原候选执行 profile 未启用');
-                const artifacts=plan.tasks.map(task=>reviewedCandidate(run,plan,task));
-                for (const [index,task] of plan.tasks.entries()) {
+                const codeTasks=plan.tasks.filter(task=>task.output!=='report');
+                const artifacts=codeTasks.map(task=>reviewedCandidate(run,plan,task));
+                for (const [index,task] of codeTasks.entries()) {
                   if (!task.attempts.some(attempt=>attempt.phase==='critic' && attempt.accepted===true && attempt.reviewedRevision===artifacts[index].revision)) {
                     throw new Error('候选缺少同一 Git 提交的独立评审');
                   }
@@ -568,14 +643,171 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     }
     for (const job of jobs) inFlight.set(job.attempt, job.id);
     await Promise.all(jobs.map(async job => {
-      try { await execute(job); }
+      try { await (job.integration ? executeIntegration(job) : execute(job)); }
       finally { inFlight.delete(job.attempt); }
     }));
     return jobs.length;
   }
 
+  function finishCloseout(run) {
+    if (run.closeout.target && !run.closeout.mergedRevision) {
+      run.closeout.mergedRevision=lifecycle.merge(run.id,run.closeout.target);
+      save(run);
+    }
+    if(run.closeout.mergedRevision) lifecycle.complete(run.id,run.closeout.mergedRevision,{
+      title:run.title,revision:run.closeout.mergedRevision,featureRevision:run.audit.revision,
+      audit:run.audit.note.slice(0,1200),
+      criteria:run.plans.at(-1).tasks.map(task=>({id:task.id,criteria:task.criteria.slice(0,400)})),
+      checks:run.closeout.target.checks,
+    });
+    run.closeout.archive=lifecycle.seal(run);
+    save(run);
+    run.closeout.retained=lifecycle.collect(run);
+    run.state='done';
+    event(run,'归档及工作区回收检查完成');
+    save(run);
+    return run;
+  }
+
+  function prepareCloseout(run) {
+    try {
+      const draft=lifecycle.prepare(run.id,run.audit.revision,run.closeout.target);
+      if(draft.queued) return run;
+      run.closeout.target=draft;
+      if(draft.conflicts && !draft.revision) {
+        const instruction='Resolve the listed conflicts, preserving the accepted behavior of both the main branch and the feature. Edit only approved conflict files.';
+        const criteria='No unresolved markers. Registered local checks pass on the exact integration commit, and both sides retain their accepted behavior.';
+        run.closeout.repair={id:'integration-conflict',title:'集成冲突',instruction,criteria,attempts:[],redoes:0,state:'ready'};
+        run.state='integration_conflict';
+      } else run.state='awaiting_merge';
+      run.notice='';
+    } catch(error) {
+      if(error.integrationDraft) run.closeout.target=error.integrationDraft;
+      run.state='merge_blocked';
+      run.notice=error.message;
+    }
+    save(run);
+    return run;
+  }
+
+  async function executeIntegration(job) {
+    let run=get(job.id);
+    const draft=run.closeout.target;
+    let task=run.closeout.repair;
+    let attempt=task.attempts.at(-1);
+    try {
+      const executor=candidateExecutor.conflictWorkspace(draft.repairCheckout.path,draft.conflicts);
+      const base=draft.repairCheckout;
+      const checkout=executor.input(base,task.artifact?.revision ?? base.baseline);
+      const context={title:run.title,task,modelProfile:job.profile,planRev:job.planRev,choices:[],
+        integration:{main:draft.base,feature:draft.featureRevision,conflicts:draft.conflicts,priorFeature:draft.previousFeature,
+          criteria:run.plans.at(-1).tasks.map(item=>({id:item.id,criteria:item.criteria.slice(0,400)}))},
+        workOrder:taskWorkOrder(run,{rev:job.planRev},{...task,deps:[],output:'candidate'}),
+        candidate:job.phase==='actor' ? {...checkout,base:undefined,editMode:executor.editMode} : {
+          artifact:{...executor.evidence(base,task.artifact),integrationRevision:task.integrated.revision,checks:task.integrated.checks},
+        }};
+      const output=await runner(job.phase,context,job.provider);
+      const current=get(job.id);
+      if (current.state!=='integration_conflict' || current.closeout.repair.attempts.at(-1)?.id!==job.attempt) {
+        return;
+      }
+      run=current;
+      task=run.closeout.repair;
+      attempt=task.attempts.at(-1);
+      attempt.usage=output.usage;
+      attempt.request=output.request;
+      if(output.delegate || (job.phase==='critic' && output.edits!==undefined)) throw new Error('集成工单响应超出角色权限');
+      if(job.phase==='actor') {
+        task.report=required(output.report,'集成修复说明',4000);
+        task.artifact=executor.apply(checkout,output.edits,task.id);
+        save(run);
+        task.integrated=lifecycle.publishRepair(run.id,draft,task.artifact.revision);
+        task.state='submitted';
+      } else {
+        attempt.reason=required(output.reason,'集成评审意见',4000);
+        if(typeof output.accepted!=='boolean') throw new Error('集成评审须明确通过或退回');
+        attempt.accepted=output.accepted;
+        attempt.reviewedRevision=task.integrated.revision;
+        if (output.accepted) {
+          task.state='accepted';
+          run.closeout.target=task.integrated;
+          run.state='awaiting_merge';
+        } else {
+          task.feedback=attempt.reason;
+          task.redoes++;
+          task.state=task.redoes<=run.maxRedoes ? 'ready' : 'failed';
+          if(task.state==='failed') {
+            run.state='merge_blocked';
+            run.notice=attempt.reason;
+          }
+        }
+      }
+      attempt.status='finished';
+    } catch(error) {
+      const current=get(job.id);
+      if(current.state!=='integration_conflict' || current.closeout.repair.attempts.at(-1)?.id!==job.attempt) return;
+      run=current;
+      task=run.closeout.repair;
+      attempt=task.attempts.at(-1);
+      attempt.status='error';
+      attempt.error=error.message;
+      attempt.usage ??= error.usage;
+      attempt.request ??= error.request;
+      if(error.code==='candidate-proposal-rejected' && task.redoes<run.maxRedoes) {
+        task.redoes++;
+        task.feedback=error.message;
+        task.state='ready';
+      } else {
+        if(error.code==='candidate-proposal-rejected') task.state='failed';
+        run.notice=error.message;
+        run.state='merge_blocked';
+      }
+    }
+    save(run);
+  }
+
+  function captureReferences(run,plan,task,attempt,input,revision) {
+    if(input===undefined) return;
+    const upstream=task.deps.map(id=>plan.tasks.find(item=>item.id===id)?.candidateArtifact?.revision).filter(Boolean);
+    try {
+      if(!Array.isArray(input) || input.length>4) throw new Error('报告最多登记四项引用');
+      attempt.references=input.flatMap(ref=>{
+        if(ref?.artifact) {
+          if(!browserVerifier || attempt.phase!=='critic' || !attempt.browser) throw new Error('本次评审没有已登记的浏览器产物');
+          const record=browserVerifier.readReference(run.id,attempt.id,attempt.browser,ref.artifact);
+          const common={revision:attempt.browser.revision,path:record.name,sha256:record.sha256,bytes:record.bytes.length,
+            source:attempt.id,browserArtifact:ref.artifact};
+          return [ref.artifact==='browser-screenshot' ? {...common,kind:'image'} :
+            {...common,kind:'text',excerpt:record.bytes.toString('utf8').slice(0,3000)}];
+        }
+        const requested=ref?.revision ?? revision ?? run.evidenceBase?.baseline;
+        if(!requested || ![revision,run.evidenceBase?.baseline,...upstream].includes(requested)) throw new Error('引用必须指向已登记的基线、候选或依赖');
+        return registerReferences([ref],{repo:run.candidateBase?.path ?? run.evidenceBase?.path,revision:requested,source:attempt.id});
+      });
+    } catch(error) {
+      attempt.referenceError=error.message;
+    }
+  }
+
+  function readImage(run,ref) {
+    if(ref.browserArtifact) {
+      const attempt=run.plans.flatMap(plan=>plan.tasks.flatMap(task=>task.attempts)).find(item=>item.id===ref.source);
+      const data=browserVerifier?.readReference(run.id,ref.source,attempt?.browser,ref.browserArtifact);
+      if(data?.sha256!==ref.sha256) throw new Error('浏览器资产已变化');
+      return {bytes:data.bytes,extension:'.png'};
+    }
+    return readRegisteredImage(run.candidateBase?.path ?? run.evidenceBase?.path,ref);
+  }
+
   return {
     get, list, tick, settings, ladder,
+    readEvidence(id,source,hash) {
+      const run=get(id);
+      const attempt=run.plans.flatMap(plan=>plan.tasks.flatMap(task=>task.attempts)).find(item=>item.id===source);
+      const reference=attempt?.references?.find(item=>item.sha256===hash);
+      if(!reference) throw new Error('证据未登记');
+      return readImage(run,reference);
+    },
     reorder(order) {
       if (!Array.isArray(order) || order.length !== defaultOrder.length || !defaultOrder.every(id => order.includes(id))) {
         throw new Error('梯度顺序必须包含每张票卡一次');
@@ -600,20 +832,25 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (1, ?)').run(JSON.stringify(policy));
       return policy;
     },
-    close: () => db.close(),
+    close: () => { lifecycle?.close(); db.close(); },
     async drain() {
-      for (let i = 0; i < 128 && list().some(run => ACTIVE.has(run.state)); i++) await tick();
+      for (let i = 0; i < 128 && list().some(run => ACTIVE.has(run.state) || ['merge_queued','integration_conflict'].includes(run.state)); i++) {
+        if(!await tick() && !list().some(run=>ACTIVE.has(run.state) || run.state==='integration_conflict')) break;
+      }
     },
     submit(input, providers = []) {
       const mode = input.mode ?? 'fixed';
       if (!['fixed', 'live'].includes(mode)) throw new Error('未知运行模式');
       const prior = input.previousId ? get(input.previousId) : null;
+      if (prior?.lifecycle && lifecycle?.fingerprint!==prior.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
+      if (prior?.state==='closing' || (prior && [...inFlight.values()].includes(prior.id))) throw new Error('先完成上一版在途工作');
       const delivery=input.delivery ?? prior?.delivery ?? 'report';
       if (!['report','candidate'].includes(delivery)) throw new Error('未知交付类型');
       if (delivery==='candidate' && (!candidateWorkspace || mode!=='live')) throw new Error('候选交付需要已配置的工作区和真实运行模式');
       if (prior && delivery!==(prior.delivery ?? 'report')) throw new Error('需要改变交付类型时请新建 Feature');
       if (prior?.candidateBase && prior.candidateBase.path!==candidateWorkspace) throw new Error('候选工作区与原设计不一致');
       const candidateBase=delivery==='candidate' ? (prior?.candidateBase ?? captureCandidateBase(candidateWorkspace)) : undefined;
+      const evidenceBase=delivery==='report' && mode==='live' && candidateWorkspace ? captureEvidenceBase(candidateWorkspace) : undefined;
       const candidateExecution=candidateBase && (prior ? prior.candidateExecution : candidateExecutor?.fingerprint);
       if (prior?.candidateExecution && prior.candidateExecution!==candidateExecutor?.fingerprint) throw new Error('原候选执行 profile 未启用');
       if (prior?.candidateExecution && prior.candidateHead!==prior.acceptedCandidateHead) {
@@ -632,7 +869,9 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       const run = {
         id: randomUUID(), title: required(input.title, 'Feature 标题', 180), design: required(input.design, 'design.md'),
         evidence: typeof input.evidence === 'string' ? input.evidence.slice(0, 18000) : '',
-        state: 'planning', mode, ...dispatch, delivery, candidateBase, candidateExecution, candidateHead, acceptedCandidateHead:candidateHead,
+        state: 'planning', mode, ...dispatch, delivery, candidateBase, evidenceBase, candidateExecution, candidateHead, acceptedCandidateHead:candidateHead,
+        browserProfile:candidateExecution ? browserVerifier?.fingerprint : undefined,
+        lifecycle:lifecycle?.fingerprint,
         dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],
         designRev: (prior?.designRev ?? 0) + 1, previousId: prior?.id,
         calls: 0, plans: [], events: [], plannerAttempts: [],
@@ -651,6 +890,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         db.exec('ROLLBACK');
         throw error;
       }
+      if(prior?.lifecycle && prior.audit?.revision) lifecycle.drop(prior.id);
       return run;
     },
     applyDispatch(id, request, providers=[]) {
@@ -722,8 +962,56 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         verifyCandidate(candidateWorkspace,run.candidateBase,revision);
       }
       run.audit = { revision:accepted ? run.candidate?.revision : undefined, accepted, note: required(note, '验收意见', 4000), at: new Date().toISOString(), planRev };
-      run.state = accepted ? 'done' : 'needs_design';
+      run.state = accepted ? (run.lifecycle ? (run.candidate ? 'merge_queued' : 'closing') : 'done') : 'needs_design';
+      if (accepted && run.lifecycle) {
+        if (lifecycle?.fingerprint!==run.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
+        run.closeout={};
+      }
       event(run, accepted ? '人工验收通过' : '人工验收退回设计');
+      save(run);
+      return run.state==='closing' ? finishCloseout(run) : run.state==='merge_queued' ? prepareCloseout(run) : run;
+    },
+    confirmMerge(id,planRev,revision) {
+      const run=get(id);
+      if (!['awaiting_merge','closing'].includes(run.state) || !run.lifecycle ||
+          lifecycle?.fingerprint!==run.lifecycle || run.audit?.planRev!==planRev || run.closeout.target?.revision!==revision) {
+        throw new Error('合入确认需要当前已验收的计划与候选 SHA');
+      }
+      if(run.state==='awaiting_merge') {
+        lifecycle.checkMerge(run.closeout.target);
+        run.closeout.approvedAt=new Date().toISOString();
+        run.state='closing';
+        save(run);
+      }
+      return finishCloseout(run);
+    },
+    prepareMerge(id) {
+      const run=get(id);
+      if (!['merge_queued','merge_blocked','merge_deferred','awaiting_merge'].includes(run.state) || lifecycle?.fingerprint!==run.lifecycle) {
+        throw new Error('当前 Feature 无法重新准备集成');
+      }
+      if(run.closeout.repair?.state==='failed' && lifecycle.target(run.audit.revision).base===run.closeout.target?.base) {
+        throw new Error('当前冲突的返工额度已用完，需要新的设计裁决');
+      }
+      const repair=run.closeout.repair;
+      if(repair?.artifact && repair.state==='acting' && lifecycle.target(run.audit.revision).base===run.closeout.target?.base) {
+        repair.integrated=lifecycle.publishRepair(run.id,run.closeout.target,repair.artifact.revision);
+        repair.state='submitted';
+        run.state='integration_conflict';
+        run.notice='';
+        save(run);
+        return run;
+      }
+      run.state='merge_queued';
+      return prepareCloseout(run);
+    },
+    deferMerge(id) {
+      const run=get(id);
+      if (!['awaiting_merge','merge_queued','merge_blocked'].includes(run.state) ||
+          run.lifecycle!==lifecycle?.fingerprint || !run.audit?.revision) throw new Error('当前 Feature 无法移出队列');
+      lifecycle.drop(id);
+      run.state='merge_deferred';
+      run.notice='已退出队列，可重新排队';
       save(run);
       return run;
     },

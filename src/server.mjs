@@ -1,3 +1,7 @@
+import { createRequire } from 'node:module';
+import { createFeatureLifecycle } from './feature-lifecycle.mjs';
+import { createLocalRegression } from './local-regression.mjs';
+import { createStaticBrowserVerifier } from './static-browser.mjs';
 import { createCandidateExecutor } from './candidate-execution.mjs';
 import { candidateWorkspace } from './candidate.mjs';
 import catalog from '../config/models.json' with { type: 'json' };
@@ -49,13 +53,23 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       if (req.url === '/api/ladder') return json(ctl.ladder());
       if (req.url === '/api/dispatch') return json(ctl.settings());
       if (req.url === '/api/connections') return json(runners.list());
-      const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:plan|orchestration)\.md)$/.exec(req.url);
+      const evidence=/^\/api\/evidence\/([a-f0-9-]+)\/([a-f0-9-]+)\/([a-f0-9]{64})$/.exec(req.url);
+      if(evidence) {
+        try {
+          const {bytes,extension}=ctl.readEvidence(...evidence.slice(1));
+          const type={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[extension];
+          return res.writeHead(200,{'Content-Type':type}).end(bytes);
+        } catch { return json({error:'证据不存在'},404); }
+      }
+      const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:plan|orchestration|task-[a-z0-9-]+|post-mortem-task-[a-z0-9-]+)\.md)$/.exec(req.url);
       if (artifact) {
         try {
           const run = ctl.get(artifact[1]);
           const [revision, file] = artifact[2].split('/');
           const plan = run.plans.find(item => item.rev === Number(revision));
-          const value = file === undefined ? run.design : file === 'plan.md' ? plan?.markdown : plan?.orchestration;
+          const task=plan?.tasks.find(item=>file==='task-'+item.id+'.md' || file==='post-mortem-task-'+item.id+'.md');
+          const value = task ? (file.startsWith('post-mortem-') ? task.postMortem : task.workOrder?.markdown) :
+            file === undefined ? run.design : file === 'plan.md' ? plan?.markdown : file==='orchestration.md' ? plan?.orchestration : undefined;
           if (!value) return json({ error: '产物不存在' }, 404);
           return res.writeHead(200, {
             'Content-Type': 'text/markdown; charset=utf-8',
@@ -71,6 +85,9 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       ['/api/archive', body => ctl.archive(body.id, body.archived)],
       ['/api/candidate', body => ctl.registerCandidate(body.id, body.planRev, body.revision, body.evidence)],
       ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note, body.revision)],
+      ['/api/confirm-merge', body => ctl.confirmMerge(body.id, body.planRev, body.revision)],
+      ['/api/prepare-merge', body => ctl.prepareMerge(body.id)],
+      ['/api/defer-merge', body => ctl.deferMerge(body.id)],
       ['/api/resume', body => ctl.resume(body.id)],
       ['/api/run-dispatch', body => ctl.applyDispatch(body.id, body, runners.list())],
       ['/api/dispatch', body => ctl.configureDispatch(body)],
@@ -93,7 +110,22 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const profilePath=process.env.FACTORY_CANDIDATE_PROFILE;
   if (profilePath && !workspace) throw new Error('候选 profile 还需要指定独立工作区');
   const candidateExecutor=profilePath ? createCandidateExecutor(workspace,JSON.parse(readFileSync(profilePath,'utf8').replace(/^\uFEFF/,''))) : undefined;
-  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,applyStartupDefaults:true});
+  const browserPath=process.env.FACTORY_STATIC_BROWSER_PROFILE;
+  let browserVerifier;
+  if (browserPath) {
+    if (!candidateExecutor || !process.env.FACTORY_CHROME || !process.env.FACTORY_PLAYWRIGHT) throw new Error('静态浏览器验收需要候选执行器、Chrome 和 Playwright');
+    const {chromium}=createRequire(import.meta.url)(resolve(process.env.FACTORY_PLAYWRIGHT));
+    const profile=JSON.parse(readFileSync(browserPath,'utf8').replace(/^\uFEFF/,''));
+    browserVerifier=createStaticBrowserVerifier({chromium,chrome:resolve(process.env.FACTORY_CHROME),repo:workspace,profile,
+      output:resolve(dirname(db),'browser-evidence')});
+  }
+  const main=process.env.FACTORY_MAIN_WORKSPACE;
+  if (main && !candidateExecutor) throw new Error('配置合入目标须启用自动候选');
+  const regressionPath=process.env.FACTORY_INTEGRATION_REGRESSION;
+  const regression=regressionPath ? createLocalRegression(JSON.parse(readFileSync(regressionPath,'utf8').replace(/^\uFEFF/,''))) : undefined;
+  const lifecycle=main ? createFeatureLifecycle({feature:workspace,main,root:resolve(dirname(db),'feature-artifacts'),
+    browserEvidence:browserVerifier ? resolve(dirname(db),'browser-evidence') : undefined,regression}) : undefined;
+  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,browserVerifier,lifecycle,applyStartupDefaults:true});
   const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(port, '127.0.0.1', () => {
     console.log('Software Factory  http://127.0.0.1:' + server.address().port);
