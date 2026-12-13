@@ -42,7 +42,9 @@ const skills = Object.fromEntries(['plan', 'orchestrate', 'actor', 'critic'].map
 function promptFor(phase, context) {
   const shape = context.helperInstruction ? '{"report":"A concise evidence-backed answer to helperInstruction"}' : {
     planner: '{"plan":"Markdown","tasks":[{"id":"review","title":"Review evidence","instruction":"...","criteria":"...","deps":[]}]} or {"needsDesign":"why"}',
-    actor: '{"report":"Markdown with evidence"}',
+    actor: context.candidate?.editable
+      ? '{"report":"Explain changes","edits":[{"path":"exact approved path","content":"complete new file text"}]}'
+      : '{"report":"Markdown with evidence"}',
     critic: '{"accepted":true|false|null,"reason":"criterion by criterion evidence","failure":{"kind":"actor_capability|review_capability|evidence_missing|instruction_unclear|other","criterion":"stable criterion label"} (optional)}',
   }[phase];
   const task = context.task && {
@@ -55,7 +57,16 @@ function promptFor(phase, context) {
   if (payload.length > 55000) throw new Error('工单证据超过单次输入上限，请拆分或缩小证据包');
   return [
     context.helperInstruction ? 'You are a research assistant for a single delegated request. Focus only on helperInstruction.' : phase === 'planner' ? skills.plan + '\n' + skills.orchestrate : skills[phase],
-    'Use only the supplied evidence. This is a report-only experiment. Do not use tools, inspect the filesystem, or make changes.',
+    'Do not use tools or inspect the filesystem. Use only the supplied evidence.',
+    phase==='planner' && context.candidate?.mode==='automatic'
+      ? 'Plan a small code change for the registered candidate.files. Each task must change at least one allowed file. If a needed path is outside the scope, return needsDesign rather than a report-only task.'
+      : '',
+    !context.helperInstruction && context.candidate?.editable
+      ? 'Propose full-text replacements for changed files from candidate.editable. Use exact allowed paths, include only changed files, and keep within the response limit. The Controller alone writes and tests the resulting candidate. Do not claim that tests ran.'
+      : '',
+    !context.helperInstruction && context.candidate?.artifact
+      ? 'Review the actual Controller-created Git diff and validation checks in candidate.artifact. Cite the exact defect or acceptance evidence.'
+      : '',
     context.choices?.length ? 'Optional: request one helper using {"delegate":{"ticket":"one of choices IDs","reason":"why this model and step","instruction":"bounded evidence task"}}. You remain responsible for the final result.' : '',
     phase==='planner' && !context.helperInstruction ? 'Omit task.routing by default. Only override a role when you have a strong, task-specific reason that materially changes expected quality, capability, or cost compared with its global default. Set only the affected role in task.routing (actor or critic) to {"ticket":"model ticket ID","reason":"why this task warrants departing from the global default"} using routingOptions. If uncertain, omit the override. Never repeat the global default as an override. The Controller enforces each role ceiling.' : '',
     context.delegatedEvidence ? 'You have received delegatedEvidence. Finish with the required final JSON; do not delegate again.' : '',

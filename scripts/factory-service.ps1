@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory)][ValidateRange(1024,65535)][int]$Port,
   [Parameter(Mandatory)][string]$Database,
   [string]$CandidateWorkspace,
+  [string]$CandidateProfile,
   [string]$Codex,
   [string]$Node = (Get-Command node -ErrorAction Stop).Source
 )
@@ -35,6 +36,7 @@ if (!$Codex) { $Codex = (Get-Command codex -ErrorAction SilentlyContinue).Source
 $codexPath = if ($Codex) { (Resolve-Path -LiteralPath $Codex).Path } else { '' }
 $instance = [guid]::NewGuid().ToString()
 $workspace = if ($CandidateWorkspace) { (Resolve-Path -LiteralPath $CandidateWorkspace).Path } else { '' }
+$profilePath = if ($CandidateProfile) { (Resolve-Path -LiteralPath $CandidateProfile).Path } else { '' }
 $entry = Join-Path $root 'src/server.mjs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 function Quote([string]$value) { "'" + $value.Replace("'","''") + "'" }
@@ -45,6 +47,7 @@ Set-Location -LiteralPath $(Quote $root)
 `$env:FACTORY_INSTANCE = '$instance'
 `$env:FACTORY_CODEX_EXECUTABLE = $(Quote $codexPath)
 `$env:FACTORY_CANDIDATE_WORKSPACE = $(Quote $workspace)
+`$env:FACTORY_CANDIDATE_PROFILE = $(Quote $profilePath)
 & $(Quote $nodePath) $(Quote $entry) *>> $(Quote $log)
 "@
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))

@@ -120,8 +120,9 @@ function event(run, message) {
   run.events.push({ at: new Date().toISOString(), message });
 }
 
-export function openController(filename, runner, { concurrency = 2, candidateWorkspace, applyStartupDefaults = false } = {}) {
+export function openController(filename, runner, { concurrency = 2, candidateWorkspace, candidateExecutor, applyStartupDefaults = false } = {}) {
   // One Controller process owns the database. All in-flight operations are report-only.
+  if (candidateExecutor && candidateExecutor.workspace!==candidateWorkspace) throw new Error('候选执行器与实例工作区不匹配');
   const db = new DatabaseSync(filename);
   db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS dispatch_settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
@@ -326,6 +327,17 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     return runner(job.phase,{...context,choices:[],delegatedEvidence:evidence},job.provider);
   }
 
+  function reviewedCandidate(run,plan,task) {
+    const artifact=task?.candidateArtifact;
+    if (!artifact || artifact.runId!==run.id || artifact.designRev!==run.designRev ||
+        artifact.planRev!==plan.rev || artifact.taskId!==task.id ||
+        !task.attempts.some(attempt=>attempt.id===artifact.attemptId && attempt.phase==='actor' &&
+          attempt.status==='finished' && attempt.provider!== 'operator' && attempt.revision===artifact.revision)) {
+      throw new Error('找不到当前工单的工厂 Actor 执行回执');
+    }
+    return artifact;
+  }
+
   async function execute(job) {
     const start = get(job.id);
     const plan = start.plans.at(-1);
@@ -343,10 +355,23 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       failures: job.phase === 'planner' ? plan?.tasks.filter(item => item.postMortem)
         .map(({id, postMortem}) => ({id, postMortem})) : undefined,
     };
-    let output, error, delegated=false;
+    let output, error, delegated=false, checkout;
     try {
+      if (start.candidateExecution) {
+        if (!candidateExecutor || start.candidateExecution!==candidateExecutor.fingerprint) throw new Error('原候选执行 profile 未启用');
+        context.choices=[];
+        if(job.phase==='planner') {
+          context.candidate={mode:'automatic',files:candidateExecutor.files};
+        } else if(job.phase==='actor') {
+          checkout=candidateExecutor.input(start.candidateBase,start.candidateHead);
+          context.candidate={editable:checkout.editable,head:checkout.head};
+        } else {
+          const artifact=reviewedCandidate(start,plan,task);
+          context.candidate={artifact:candidateExecutor.evidence(start.candidateBase,artifact)};
+        }
+      }
       output = await runner(job.phase, context, job.provider);
-      if (output.delegate && start.ticketOrder) {
+      if (output.delegate && start.ticketOrder && !start.candidateExecution) {
         delegated=true;
         output = await delegate(job,context,output.delegate,output.usage,output.request);
       }
@@ -387,9 +412,17 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           event(run, '激活计划 rev ' + (job.planRev + 1));
         }
       } else if (job.phase === 'actor') {
-        currentTask.report = required(output.report, '任务报告');
-        attempt.report = currentTask.report;
-        currentTask.state = 'submitted';
+        const report=required(output.report,'任务报告');
+        if (checkout) {
+          const result=candidateExecutor.apply(checkout,output.edits,currentTask.id);
+          const artifact={...result,runId:run.id,designRev:run.designRev,planRev:current.rev,taskId:currentTask.id,attemptId:attempt.id};
+          currentTask.candidateArtifact=artifact;
+          currentTask.revision=attempt.revision=artifact.revision;
+          run.candidateHead=artifact.revision;
+          event(run,currentTask.id+' · Actor 候选 '+artifact.revision.slice(0,12)+' 已通过预登记检查');
+        }
+        currentTask.report=attempt.report=report;
+        currentTask.state='submitted';
       } else {
         const reason=required(output.reason,'审查意见',4000);
         const failure=reviewFailure(output.failure,reason);
@@ -400,7 +433,16 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         attempt.accepted=output.accepted;
         attempt.failure=failure;
         currentTask.feedback=reason;
-        if (output.accepted===true) currentTask.state='accepted';
+        if (output.accepted===true) {
+          if (run.candidateExecution && reviewedCandidate(run,current,currentTask).revision!==context.candidate?.artifact?.revision) {
+            throw new Error('独立评审对应的候选已变化');
+          }
+          if (context.candidate?.artifact) {
+            attempt.reviewedRevision=context.candidate.artifact.revision;
+            run.acceptedCandidateHead=attempt.reviewedRevision;
+          }
+          currentTask.state='accepted';
+        }
         else if (output.accepted===null) {
           if (nextEscalation(run,'critic',currentTask,attempt,failure)) currentTask.state='submitted';
           else throw new Error('独立评审无法判断，当前没有可用的更高档位：'+reason);
@@ -436,6 +478,20 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if (job.phase==='planner' && output!==undefined && !error) {
         attempt.validation={designRev:run.designRev,planRev:job.planRev+1,error:failure.message,structure:plannerStructure(output)};
       }
+      if (checkout && failure.code==='candidate-proposal-rejected') {
+        currentTask.feedback=failure.message;
+        if (currentTask.redoes<run.maxRedoes) {
+          currentTask.redoes++;
+          currentTask.state='ready';
+          event(run,currentTask.id+' · 候选检查退回 Actor：'+failure.message);
+        } else {
+          currentTask.state='failed';
+          currentTask.postMortem='# 候选检查失败\n\n'+failure.message;
+          event(run,currentTask.id+' · 候选检查返工额度已用完');
+        }
+        save(run);
+        return;
+      }
       if (currentTask) currentTask.state = recoverState[currentTask.state] ?? currentTask.state;
       run.resumeState = job.phase === 'planner' ? 'planning' : 'executing';
       run.state = 'waiting';
@@ -455,7 +511,27 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         const plan = run.plans.at(-1);
         if (run.state === 'executing') {
           if (plan.tasks.every(task => task.state === 'accepted')) {
-            if (run.delivery === 'candidate') {
+            if (run.candidateExecution) {
+              try {
+                if (!candidateExecutor || run.candidateExecution!==candidateExecutor.fingerprint) throw new Error('原候选执行 profile 未启用');
+                const artifacts=plan.tasks.map(task=>reviewedCandidate(run,plan,task));
+                for (const [index,task] of plan.tasks.entries()) {
+                  if (!task.attempts.some(attempt=>attempt.phase==='critic' && attempt.accepted===true && attempt.reviewedRevision===artifacts[index].revision)) {
+                    throw new Error('候选缺少同一 Git 提交的独立评审');
+                  }
+                }
+                run.candidate={...verifyCandidate(candidateWorkspace,run.candidateBase,run.candidateHead),planRev:plan.rev,
+                  evidence:artifacts.map(artifact=>artifact.taskId+' · '+artifact.revision+' · '+artifact.checks.map(check=>check.name).join('、')).join('\n'),
+                  at:new Date().toISOString()};
+                run.state='audit';
+                event(run,'所有候选已独立评审，等待人工 Audit');
+              } catch(error) {
+                run.resumeState='executing';
+                run.state='waiting';
+                run.notice=error.message;
+                event(run,run.notice);
+              }
+            } else if (run.delivery === 'candidate') {
               run.state = 'awaiting_candidate';
               event(run, '报告任务通过，等待登记实际候选提交');
             } else {
@@ -467,8 +543,10 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           }
           if (plan.tasks.some(task => task.state === 'failed')) {
             if ([...inFlight.values()].includes(run.id)) continue;
-            run.state = run.plans.length < 2 ? 'planning' : 'needs_design';
-            run.notice = run.state === 'needs_design' ? '改道后仍有失败任务，请查看复盘并修订设计' : 'Planner 根据失败分析重排';
+            const rejectedCandidate=run.candidateExecution && run.candidateHead!==run.acceptedCandidateHead;
+            run.state = run.plans.length < 2 && !rejectedCandidate ? 'planning' : 'needs_design';
+            run.notice = rejectedCandidate ? '未获评审通过的候选保留在独立分支，请裁决后从已验收检查点另行启动' :
+              run.state === 'needs_design' ? '改道后仍有失败任务，请查看复盘并修订设计' : 'Planner 根据失败分析重排';
             event(run, run.notice);
             save(run);
           }
@@ -477,12 +555,14 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           const job = claim(run, 'planner');
           if (job) jobs.push(job);
         } else if (run.state === 'executing') {
+          if (run.candidateExecution && [...inFlight.values()].includes(run.id)) continue;
           for (const task of plan.tasks) {
             if (jobs.length >= capacity || run.state !== 'executing') break;
             const ready = task.state === 'ready' && task.deps.every(id => plan.tasks.some(dep => dep.id === id && dep.state === 'accepted'));
             if (!ready && task.state !== 'submitted') continue;
             const job = claim(run, ready ? 'actor' : 'critic', task);
             if (job) jobs.push(job);
+            if (run.candidateExecution) break;
           }
         }
     }
@@ -534,6 +614,16 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if (prior && delivery!==(prior.delivery ?? 'report')) throw new Error('需要改变交付类型时请新建 Feature');
       if (prior?.candidateBase && prior.candidateBase.path!==candidateWorkspace) throw new Error('候选工作区与原设计不一致');
       const candidateBase=delivery==='candidate' ? (prior?.candidateBase ?? captureCandidateBase(candidateWorkspace)) : undefined;
+      const candidateExecution=candidateBase && (prior ? prior.candidateExecution : candidateExecutor?.fingerprint);
+      if (prior?.candidateExecution && prior.candidateExecution!==candidateExecutor?.fingerprint) throw new Error('原候选执行 profile 未启用');
+      if (prior?.candidateExecution && prior.candidateHead!==prior.acceptedCandidateHead) {
+        throw new Error('先解决旧设计的未验收候选，之后再派新设计');
+      }
+      if (candidateExecution && list().some(run=>run.candidateExecution &&
+          ((run.id!==prior?.id && !['done','superseded'].includes(run.state)) || [...inFlight.values()].includes(run.id)))) {
+        throw new Error('候选工作区已有在途的自动候选任务');
+      }
+      const candidateHead=candidateExecution ? (prior?.candidateHead ?? captureCandidateBase(candidateWorkspace).baseline) : undefined;
       const dispatch = mode === 'live' ? dispatchSnapshot(providers) : {
         policy:null,routes:{planner:'codex',actor:'deepseek',critic:'codex'},
         maxCalls:bounded(input.maxCalls,40,40,1),maxRedoes:bounded(input.maxRedoes,3,3),
@@ -542,7 +632,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       const run = {
         id: randomUUID(), title: required(input.title, 'Feature 标题', 180), design: required(input.design, 'design.md'),
         evidence: typeof input.evidence === 'string' ? input.evidence.slice(0, 18000) : '',
-        state: 'planning', mode, ...dispatch, delivery, candidateBase,
+        state: 'planning', mode, ...dispatch, delivery, candidateBase, candidateExecution, candidateHead, acceptedCandidateHead:candidateHead,
         dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],
         designRev: (prior?.designRev ?? 0) + 1, previousId: prior?.id,
         calls: 0, plans: [], events: [], plannerAttempts: [],
@@ -609,6 +699,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     },
     registerCandidate(id, planRev, revision, evidence) {
       const run=get(id);
+      if (run.candidateExecution) throw new Error('自动候选只接受已派发 Actor 的执行回执');
       if (run.delivery!=='candidate' || !['awaiting_candidate','audit'].includes(run.state) || run.plans.at(-1)?.rev!==planRev) {
         throw new Error('候选登记状态或版本不匹配');
       }

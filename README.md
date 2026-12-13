@@ -25,9 +25,25 @@
 
 ## 代码候选与报告
 
-以 `-CandidateWorkspace <独立 Git 检出目录>` 启动，或直接运行时设置 `FACTORY_CANDIDATE_WORKSPACE`。新建 Feature 选择「代码候选与复验证据」，提交时记录工作区、当前分支与基线。使用独立干净的检出。工厂目前的模型执行器仍负责报告；代码由人工或外部执行器生成并提交。
+自动代码候选需要同时指定独立的干净 Git worktree 与实例拥有者登记的 JSON profile。worktree 使用 `codex/` 分支。先确定可发送给所选模型供应商的源文件，再配置 profile。例如：
 
-报告任务通过后，先在「待你处理」登记实际提交 SHA 及复验证据。Controller 检查候选是原分支当前干净的 HEAD，继承已登记的基线并包含文件变更。终验对同一个提交再次检查。报告类型仍按报告验收。候选登记不会提交 Git、合并或部署。
+```json
+{
+  "files": ["src/example.mjs", "config/example.json"],
+  "checks": [
+    { "name": "模块语法", "kind": "module-syntax", "path": "src/example.mjs" },
+    { "name": "配置可解析", "kind": "json", "path": "config/example.json" }
+  ]
+}
+```
+
+启动 Windows 服务时传入 `-CandidateWorkspace <worktree>` 与 `-CandidateProfile <profile.json>`。直接启动 Node 时对应设置 `FACTORY_CANDIDATE_WORKSPACE` 与 `FACTORY_CANDIDATE_PROFILE`。每个自动执行实例独占一个 worktree 和数据库。profile 放在 worktree 之外。状态接口显示 `automaticCandidate: true` 时，提交「代码候选与复验证据」将启用自动执行。
+
+已派发的 Actor 接收允许修改的文本，并按原文件名提交完整替换。Controller 检查路径、文件模式和大小，只运行 profile 登记的内置检查。支持 `module-syntax`、`json` 以及带 `value` 的 `contains`。语法检查解析代码。执行器不执行候选代码、模型生成的命令或外部测试。当前限小型已跟踪文本替换。新增或删除文件及代码运行测试需要另外授权的隔离运行器。无法在给定范围交付时，Planner 退回设计。
+
+Controller 为通过内置检查的实际变更创建 Git 提交，把提交、变更、检查结果和当前派发回执交给独立 Critic。返工由 Controller 再次派 Actor。终验确认同一个提交，Designer 提供设计裁决和最终验收。耗尽返工且分支还有未获接受的候选时，保留分支和证据，停在待裁决。自动模式禁止以人工登记替代 Actor 回执。
+
+仅配置工作区的旧实例保留原有手动候选记录和兼容入口。报告模式维持原流程。所有候选留在本机 worktree，合并与部署需单独操作。
 
 ## 运行
 
@@ -61,4 +77,4 @@
 - **本机模型** 替换模型 ID 和 127.0.0.1 上的 OpenAI 兼容 Chat Completions 端点，部署后再启用。初始选项为 Ollama 的 qwen3.5:4b。
 - 实呼模式沿用全局 Planner、Actor、Critic 配置，并在派工前检查调用次数。只有提交实呼设计或恢复实呼任务才消耗模型用量。云端适配器收到设计、工单和相关证据文本。设置页的登录检查不发推理请求。
 
-当前模型执行器负责报告。本机 Git 候选可单独登记和验收。自动生成候选代码、外部 CI 和部署由独立执行器接入。模型调用量记录见各次尝试。订阅窗口余额目前通过 Codex 的 Usage 页面查看。
+报告执行器与小型代码候选执行器各自运行。外部 CI 和部署由独立执行器接入。模型调用量记录见各次尝试。订阅窗口余额目前通过 Codex 的 Usage 页面查看。

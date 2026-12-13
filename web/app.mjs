@@ -283,6 +283,11 @@ function showTask(task, run) {
     taskUsage(panel,task,run);
     detail(panel,'工单',task.instruction);
     detail(panel,'验收标准',task.criteria);
+    if (task.candidateArtifact) {
+      const artifact=task.candidateArtifact;
+      detail(panel,'Actor Git 候选 · '+artifact.revision.slice(0,12),
+        [artifact.revision, ...artifact.changedFiles, ...artifact.checks.map(check=>check.name+' · '+check.result)].join('\n'));
+    }
     const review=latestCriticReview(task);
     if (review) detail(panel,'最新独立评审',review).open=true;
     if (task.report) detail(panel,'结果报告',task.report).open = true;
@@ -438,7 +443,7 @@ function render() {
     add(inbox,'h3','等待最终验收');
     add(inbox,'p','核对交付产物与成功标准，记录本轮结论。');
     action(inbox,'记录终验',()=>showAudit(run),true);
-    if (run.delivery==='candidate') action(inbox,'更新候选',()=>showCandidate(run));
+    if (run.delivery==='candidate' && !run.candidateExecution) action(inbox,'更新候选',()=>showCandidate(run));
   } else if (run.state==='waiting') {
     action(inbox,'恢复运行',async()=>{
       try { await api('resume',{id:run.id}); await refresh(true); } catch(error) { showError(error); }

@@ -1,3 +1,4 @@
+import { createCandidateExecutor } from './candidate-execution.mjs';
 import { candidateWorkspace } from './candidate.mjs';
 import catalog from '../config/models.json' with { type: 'json' };
 import { createServer } from 'node:http';
@@ -26,7 +27,7 @@ async function readJson(req) {
   return data;
 }
 
-export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false }={}) {
+export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false }={}) {
   return createServer(async (req, res) => {
     const host = '127.0.0.1:' + req.socket.localPort;
     res.setHeader('Cache-Control', 'no-store');
@@ -41,8 +42,8 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if (req.method === 'GET') {
       const asset = assets.get(req.url);
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
-      if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,handoffEnabled:false});
+      if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false});
       if (req.url === '/api/runs') return json(ctl.list());
       if (req.url === '/api/catalog') return json({...catalog,tickets:modelTickets});
       if (req.url === '/api/ladder') return json(ctl.ladder());
@@ -89,8 +90,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   mkdirSync(dirname(db), { recursive: true });
   const runners = createRunners();
   const workspace = candidateWorkspace(process.env.FACTORY_CANDIDATE_WORKSPACE);
-  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,applyStartupDefaults:true});
-  const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace)});
+  const profilePath=process.env.FACTORY_CANDIDATE_PROFILE;
+  if (profilePath && !workspace) throw new Error('候选 profile 还需要指定独立工作区');
+  const candidateExecutor=profilePath ? createCandidateExecutor(workspace,JSON.parse(readFileSync(profilePath,'utf8').replace(/^\uFEFF/,''))) : undefined;
+  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,applyStartupDefaults:true});
+  const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(port, '127.0.0.1', () => {
     console.log('Software Factory  http://127.0.0.1:' + server.address().port);
     setInterval(() => {
