@@ -81,6 +81,23 @@ Controller 校验压缩归档后才回收安全的 task 和集成 worktree。纯
 
 ## 模型连接
 
+### 按工单挂载项目技能
+
+用 `FACTORY_PROJECT_SKILLS` 指向项目的 JSON 清单。每个项目可以用自己的清单。技能文件相对清单目录定位，路径须留在该目录内。示例：
+
+```json
+{
+  "skills": [{
+    "id": "release-review",
+    "summary": "按发布清单执行和复验",
+    "file": "skills/release-review/SKILL.md",
+    "sections": {"actor": ["Workflow"], "critic": ["Verify"]}
+  }]
+}
+```
+
+段名匹配 Markdown 的二级标题。提交设计时冻结清单里的文本和哈希。Planner 只收到 ID、摘要和适用角色，可用工单的 `skills.actor`、`skills.critic` 各选择最多两项。Controller 校验角色和长度，工单显示所选段落及哈希。已提交的版本沿用原技能，新提交读取项目当前清单。Codex CLI、DeepSeek、SiliconFlow 和本机 HTTP 模型共用这一提示词机制。挂载内容作为工单资料，工具权限仍由执行器配置控制。
+
 [模型目录](config/models.json) 定义各连接提供的模型与推理强度。重启后读取目录变更。梯度票卡可拖动或用箭头排序，顺序保存在当前实例的 SQLite 中。档位从高到低排序。每个角色设置默认档和最高档，初次提交保存一份梯度和角色配置。Planner 可为工单建议档位，Controller 检查该角色的上限和连接后派工。每次角色尝试最多下派一个证据子任务，子任务和续答计入原调用限制。连接检查读取 HTTP 模型目录，Codex 检查本机登录。
 
 - **全局调度** 在「模型与调度」保存。现有 Feature 可在「待你处理 → 调整后续派工」预览并应用当前全局默认，无需提交新设计。已发出的调用沿用它的记录，待派工与后续重试采用新调度版本。调用次数、已验收产物和任务依赖继续保留。每次提交设计会保存角色的服务、模型、Codex 推理强度及调用限制快照。角色和任务上限按 Feature 版本计，未完成和失败的已发请求也计数。

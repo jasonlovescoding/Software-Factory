@@ -1,6 +1,7 @@
 import startupDefaults from '../config/dispatch-defaults.json' with { type: 'json' };
 import { latestTaskReview, postMortemFilename, taskWorkOrder } from './task-artifacts.mjs';
 import { registerReferences, reviewReferences, readRegisteredImage } from './report-evidence.mjs';
+import { mountProjectSkills } from './project-skills.mjs';
 import { planLimits, plannerStructure } from './plan-contract.mjs';
 import { captureCandidateBase, captureEvidenceBase, verifyCandidate, candidateHandoffReceipt } from './candidate.mjs';
 import catalog from '../config/models.json' with { type: 'json' };
@@ -96,7 +97,8 @@ function parsePlan(result, rev, run) {
     }
     const output=item.output ?? (run.candidateExecution ? 'candidate' : 'report');
     if (!['candidate','report','both'].includes(output) || (output!=='report' && !run.candidateExecution)) throw new Error('任务交付类型与 Feature 能力不匹配');
-    tasks.set(id, { id, title, instruction, criteria, deps, output, routing:Object.keys(routing).length ? routing : undefined, state: 'ready', redoes: 0, attempts: [] });
+    const mountedSkills=mountProjectSkills(run.projectSkills ?? [],item.skills);
+    tasks.set(id, { id, title, instruction, criteria, deps, output, mountedSkills, routing:Object.keys(routing).length ? routing : undefined, state: 'ready', redoes: 0, attempts: [] });
   }
   const path = new Set(), visited = new Set();
   function visit(id) {
@@ -127,7 +129,7 @@ function event(run, message) {
   run.events.push({ at: new Date().toISOString(), message });
 }
 
-export function openController(filename, runner, { concurrency = 2, candidateWorkspace, candidateExecutor, browserVerifier, lifecycle, applyStartupDefaults = false } = {}) {
+export function openController(filename, runner, { concurrency = 2, candidateWorkspace, candidateExecutor, browserVerifier, lifecycle, loadSkills, applyStartupDefaults = false } = {}) {
   // One Controller process owns the database. All in-flight operations are report-only.
   if (browserVerifier && !candidateExecutor) throw new Error('浏览器验收需要自动候选执行器');
   if (candidateExecutor && candidateExecutor.workspace!==candidateWorkspace) throw new Error('候选执行器与实例工作区不匹配');
@@ -321,7 +323,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     save(run);
     let evidence;
     try {
-      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],helperInstruction:instruction},profile.provider);
+      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],mountedSkills:undefined,helperInstruction:instruction},profile.provider);
       trace.usage=result.usage;
       trace.request=result.request;
       evidence={report:required(result.report,'子任务报告',5000)};
@@ -368,6 +370,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       routingOptions:job.phase==='planner' ? Object.fromEntries(['actor','critic'].map(phase=>[phase,roleChoices(start,phase)
         .filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label}))])) : undefined,
       task, workOrder:task?.workOrder, reviewArtifact:job.phase==='actor' && task ? latestTaskReview(task) : undefined,
+      skillCatalog:job.phase==='planner' ? start.projectSkills?.map(({id,summary,byRole})=>({id,summary,roles:Object.keys(byRole)})) : undefined,
+      mountedSkills:task?.mountedSkills?.[job.phase],
       evidenceRevision:task ? start.evidenceBase?.baseline : undefined,
       upstream: task?.deps.map(id => {
         const upstream = plan.tasks.find(item => item.id === id);
@@ -870,6 +874,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         id: randomUUID(), title: required(input.title, 'Feature 标题', 180), design: required(input.design, 'design.md'),
         evidence: typeof input.evidence === 'string' ? input.evidence.slice(0, 18000) : '',
         state: 'planning', mode, ...dispatch, delivery, candidateBase, evidenceBase, candidateExecution, candidateHead, acceptedCandidateHead:candidateHead,
+        projectSkills:loadSkills?.(),
         browserProfile:candidateExecution ? browserVerifier?.fingerprint : undefined,
         lifecycle:lifecycle?.fingerprint,
         dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],

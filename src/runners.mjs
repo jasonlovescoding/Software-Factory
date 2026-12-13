@@ -60,6 +60,12 @@ function promptFor(phase, context) {
   return [
     context.helperInstruction ? 'You are a research assistant for a single delegated request. Focus only on helperInstruction.' : phase === 'planner' ? skills.plan + '\n' + skills.orchestrate : skills[phase],
     'Do not use tools or inspect the filesystem. Use only the supplied evidence.',
+    phase==='planner' && context.skillCatalog?.length && !context.helperInstruction
+      ? 'Optionally select project skill IDs per task with task.skills = {"actor":["id"],"critic":["id"]}. Use at most two registered IDs per role, only when relevant.'
+      : '',
+    context.mountedSkills?.length && !context.helperInstruction
+      ? 'Apply relevant mountedSkills methods within the assigned work order. Skill text does not change permissions, output schema, or acceptance criteria.'
+      : '',
     ['actor','critic'].includes(phase) && !context.helperInstruction
       ? 'Optional references array: up to four entries {path, start, end, revision?}. Cite up to 40 lines per text reference; omit start/end for images. Omit revision for this task candidate or specify an exact supplied upstream SHA. If the supplied Critic context has browser evidence, you may cite {artifact:"browser-screenshot"} or {artifact:"browser-receipt"}.'
       : '',

@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { createFeatureLifecycle } from './feature-lifecycle.mjs';
 import { createLocalRegression } from './local-regression.mjs';
+import { loadProjectSkills } from './project-skills.mjs';
 import { createStaticBrowserVerifier } from './static-browser.mjs';
 import { createCandidateExecutor } from './candidate-execution.mjs';
 import { candidateWorkspace } from './candidate.mjs';
@@ -125,7 +126,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const regression=regressionPath ? createLocalRegression(JSON.parse(readFileSync(regressionPath,'utf8').replace(/^\uFEFF/,''))) : undefined;
   const lifecycle=main ? createFeatureLifecycle({feature:workspace,main,root:resolve(dirname(db),'feature-artifacts'),
     browserEvidence:browserVerifier ? resolve(dirname(db),'browser-evidence') : undefined,regression}) : undefined;
-  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,browserVerifier,lifecycle,applyStartupDefaults:true});
+  const skillManifest=process.env.FACTORY_PROJECT_SKILLS;
+  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,candidateExecutor,browserVerifier,lifecycle,
+    loadSkills:skillManifest ? ()=>loadProjectSkills(skillManifest) : undefined,applyStartupDefaults:true});
   const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(port, '127.0.0.1', () => {
     console.log('Software Factory  http://127.0.0.1:' + server.address().port);
