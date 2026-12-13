@@ -34,7 +34,8 @@
   <div class="switcher" id="settingsTabs"><button type="button" aria-pressed="true" data-pane="routing">全局调度</button><button type="button" aria-pressed="false" data-pane="services">模型梯度与连接</button></div>
   <form id="dispatchForm"><h3>全局路由与调用上限</h3><div id="dispatchFields"></div><p id="dispatchMessage" class="message" role="status"></p><button class="primary">保存调度设置</button></form>
   <section id="servicesPane" hidden>
-    <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。拖动手柄调整角色可用档位的顺序。</p></div><button type="button" id="probeAll">检查连接</button></div>
+    <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。拖动手柄调整角色可用档位的顺序。</p></div><div class="ticket-moves"><button type="button" id="addLadderTicket" aria-expanded="false" aria-controls="ladderPool">新增模型</button><button type="button" id="probeAll">检查连接</button></div></div>
+    <div id="ladderPool" hidden></div>
     <div id="ladder" aria-label="模型梯度"></div>
     <p id="ladderStatus" class="message" role="status"></p>
     <h3>连接配置</h3><div id="providers"></div>

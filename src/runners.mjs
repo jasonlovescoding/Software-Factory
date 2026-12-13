@@ -287,6 +287,29 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
   run.available = available;
   return {
     run, list,
+    async discoverModels(id) {
+      if(!['siliconflow','deepseek'].includes(id)) throw new Error('该服务商不支持刷新模型目录');
+      const config=get(id);
+      if(!config.key) throw new Error('请先配置此服务商的 API Key');
+      const url=new URL(config.endpoint.replace(/chat\/completions$/, 'models'));
+      if(id==='siliconflow') {
+        url.searchParams.set('type','text');
+        url.searchParams.set('sub_type','chat');
+      }
+      let response;
+      try {
+        response=await fetcher(url.href,{headers:{Authorization:'Bearer '+config.key,Accept:'application/json'},
+          redirect:'error',signal:AbortSignal.timeout(10000)});
+      } catch {
+        throw new Error('读取服务商模型目录失败');
+      }
+      if(!response.ok) throw new Error('读取服务商模型目录失败 · HTTP '+response.status);
+      const data=await response.json();
+      if(!Array.isArray(data?.data) || data.data.length>1000) throw new Error('服务商返回了无效的模型目录');
+      return data.data.filter(item=>typeof item?.id==='string' && /^[a-zA-Z0-9./:_-]{1,120}$/.test(item.id) &&
+        (!Array.isArray(item.output_modalities) || item.output_modalities.includes('text')))
+        .map(item=>({model:item.id,label:typeof item.name==='string' && item.name.trim() && item.name.length<=120 ? item.name.trim() : item.id}));
+    },
     async probe(id, model) {
       const config = get(id);
       const result = (state, label) => ({state, label, at: new Date().toISOString()});

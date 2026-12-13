@@ -35,9 +35,9 @@ export const modelTickets = catalog.models.flatMap(model => {
 });
 const defaultTicket = {planner:'sol-medium', actor:'deepseek', critic:'sol-low'};
 
-function configureRoleTickets(role, phase, order, connections = []) {
+function configureRoleTickets(role, phase, order, connections = [], tickets=modelTickets) {
   const configuredModel = role.model || connections.find(item=>item.id===role.provider)?.model;
-  const direct = modelTickets.find(ticket=>ticket.provider===role.provider && ticket.model===configuredModel && ticket.effort===role.effort);
+  const direct = tickets.find(ticket=>order.includes(ticket.id) && ticket.provider===role.provider && ticket.model===configuredModel && ticket.effort===role.effort);
   const fallbackModel = role.provider==='codex' ? catalog.models.find(model=>model.id==='sol') : catalog.models.find(model=>model.provider===role.provider);
   const fallback = modelTickets.find(ticket=>ticket.model===fallbackModel?.model && ticket.provider===role.provider && ticket.effort===role.effort);
   const ticket = role.ticket ?? direct?.id ?? fallback?.id ?? defaultTicket[phase];
@@ -136,12 +136,19 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   const db = new DatabaseSync(filename);
   db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS dispatch_settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
+  db.exec('CREATE TABLE IF NOT EXISTS discovered_models (provider TEXT PRIMARY KEY, body TEXT NOT NULL)');
   const settings = () => dispatchPolicy(JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=1').get()?.body ?? '{}'));
-  const defaultOrder = modelTickets.map(ticket => ticket.id);
+  const readDiscovered=db.prepare('SELECT body FROM discovered_models');
+  const tickets=()=>[...modelTickets,...readDiscovered.all().flatMap(row=>JSON.parse(row.body))];
+  const allTicketIds=()=>tickets().map(ticket=>ticket.id);
+  const defaultOrder = modelTickets.filter(ticket=>!ticket.poolOnly).map(ticket => ticket.id);
   const ladder = () => {
+    const available=allTicketIds();
     const saved = JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=2').get()?.body ?? '[]');
-    return [...new Set([...saved.flatMap(id=>defaultOrder.includes(id)?[id]:defaultOrder.filter(ticket=>ticket.startsWith(id+'-'))),...defaultOrder])].filter(id => defaultOrder.includes(id));
+    if(!Array.isArray(saved)) return [...new Set(saved.selected)].filter(id=>available.includes(id));
+    return [...new Set([...saved.flatMap(id=>available.includes(id)?[id]:available.filter(ticket=>ticket.startsWith(id+'-'))),...defaultOrder])];
   };
+  const saveLadder=order=>db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (2, ?)').run(JSON.stringify({selected:order}));
   if (applyStartupDefaults && db.prepare('SELECT body FROM dispatch_settings WHERE id=3').get()?.body!==startupDefaults.id) {
     const policy=settings();
     for (const [phase,role] of Object.entries(startupDefaults.roles)) {
@@ -153,7 +160,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     try {
       const order=ladder();
       if (Object.values(startupDefaults.roles).some(role=>order.indexOf(role.ticket)<order.indexOf(role.ceiling))) {
-        saveSetting.run(2,JSON.stringify(defaultOrder));
+        saveLadder([...new Set([...defaultOrder,...order])]);
       }
       saveSetting.run(1,JSON.stringify(dispatchPolicy(policy)));
       saveSetting.run(3,startupDefaults.id);
@@ -166,18 +173,19 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   function dispatchSnapshot(providers) {
     const policy=settings();
     const order=ladder();
+    const registry=tickets();
     for (const phase of phases) {
       const role=policy.roles[phase];
       role.model ||= providers.find(item=>item.id===role.provider)?.model ?? '';
       if (!providers.length) continue;
-      const effective=configureRoleTickets(role,phase,order,providers);
-      const ticket=modelTickets.find(item=>item.id===effective.ticket);
+      const effective=configureRoleTickets(role,phase,order,providers,registry);
+      const ticket=registry.find(item=>item.id===effective.ticket);
       policy.roles[phase]={...effective,provider:ticket.provider,model:ticket.model,effort:ticket.effort};
     }
     return {
       policy,
       routes:Object.fromEntries(phases.map(phase=>[phase,policy.roles[phase].provider])),
-      ticketOrder:providers.length ? order.map(id=>modelTickets.find(ticket=>ticket.id===id)) : undefined,
+      ticketOrder:providers.length ? order.map(id=>registry.find(ticket=>ticket.id===id)) : undefined,
       maxCalls:policy.maxCalls,
       maxRedoes:policy.maxRedoes,
     };
@@ -886,6 +894,25 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
 
   return {
     get, list, tick, settings, ladder,
+    modelCatalog() {
+      return {...catalog,models:[...catalog.models,...readDiscovered.all().flatMap(row=>JSON.parse(row.body))],tickets:tickets()};
+    },
+    updateModelCatalog(provider,models) {
+      if(!['siliconflow','deepseek'].includes(provider) || !Array.isArray(models)) throw new Error('无效服务商模型目录');
+      const current=ladder();
+      const byModel=new Map();
+      for(const item of tickets()) {
+        if(item.provider===provider && item.discovered && current.includes(item.id)) byModel.set(item.model,item);
+      }
+      for(const {model,label} of models) {
+        if(modelTickets.some(ticket=>ticket.provider===provider && ticket.model===model)) continue;
+        const id=provider+'-api-'+createHash('sha256').update(model).digest('hex').slice(0,20);
+        byModel.set(model,{id,provider,model,label,effort:null,discovered:true,poolOnly:true});
+      }
+      db.prepare('INSERT OR REPLACE INTO discovered_models VALUES (?, ?)').run(provider,JSON.stringify([...byModel.values()]));
+      return this.modelCatalog();
+    },
+    buildStatus:()=>candidateBuildStatus,
     submitTaskFeedback(input) {
       const run=get(input.id);
       const {task,record}=taskFeedbackRecord(run,input,{id:randomUUID(),at:new Date().toISOString()});
@@ -927,25 +954,39 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       return readImage(run,reference);
     },
     reorder(order) {
-      if (!Array.isArray(order) || order.length !== defaultOrder.length || !defaultOrder.every(id => order.includes(id))) {
+      const active=ladder();
+      if (!Array.isArray(order) || order.length !== active.length || !active.every(id => order.includes(id))) {
         throw new Error('梯度顺序必须包含每张票卡一次');
       }
       for (const [phase,role] of Object.entries(settings().roles)) {
-        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,order);
+        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,order,[],tickets());
       }
-      db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (2, ?)').run(JSON.stringify(order));
+      saveLadder(order);
       return order;
+    },
+    changeLadder({action,id}) {
+      const active=ladder();
+      if(!['add','remove'].includes(action) || !allTicketIds().includes(id)) throw new Error('请选择目录中的模型');
+      if(action==='add' && active.includes(id)) throw new Error('此票卡已在梯度中');
+      if(action==='remove' && !active.includes(id)) throw new Error('此票卡已移出梯度');
+      const next=action==='add' ? [...active,id] : active.filter(item=>item!==id);
+      if(action==='remove') for(const [phase,role] of Object.entries(settings().roles)) {
+        const effective=configureRoleTickets(role,phase,active,[],tickets());
+        if(effective.ticket===id || effective.ceiling===id) throw new Error(phase+' 仍使用此票卡作为默认或最高档，请先调整角色');
+      }
+      saveLadder(next);
+      return next;
     },
     configureDispatch(input) {
       const policy = dispatchPolicy(input);
       for (const role of Object.values(policy.roles)) {
-        if (role.model && !catalog.models.some(item => item.provider === role.provider && item.model === role.model)) {
+        if (role.model && !tickets().some(item => item.provider === role.provider && item.model === role.model)) {
           throw new Error('请从该服务商的模型目录选择模型');
         }
       }
       for (const phase of phases) {
         const role=policy.roles[phase];
-        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,ladder());
+        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,ladder(),[],tickets());
       }
       db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (1, ?)').run(JSON.stringify(policy));
       return policy;

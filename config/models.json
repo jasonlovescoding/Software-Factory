@@ -54,6 +54,13 @@
       "label": "GLM-5.3 Flash"
     },
     {
+      "id": "sf-qwen35",
+      "provider": "siliconflow",
+      "model": "Qwen/Qwen3.5-35B-A3B",
+      "label": "Qwen3.5 35B A3B",
+      "poolOnly": true
+    },
+    {
       "id": "sf-qwen",
       "provider": "siliconflow",
       "model": "Qwen/Qwen3.5-9B",

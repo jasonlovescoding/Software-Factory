@@ -52,7 +52,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
       if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo});
       if (req.url === '/api/runs') return json(ctl.list());
-      if (req.url === '/api/catalog') return json({...catalog,tickets:modelTickets});
+      if (req.url === '/api/catalog') return json(ctl.modelCatalog?.() ?? {...catalog,tickets:modelTickets});
       if (req.url === '/api/ladder') return json(ctl.ladder());
       if (req.url === '/api/dispatch') return json(ctl.settings());
       if (req.url === '/api/connections') return json(runners.list());
@@ -91,6 +91,8 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       ['/api/submit', body => ctl.submit(body, runners.list())],
       ['/api/task-feedback', body => ctl.submitTaskFeedback(body)],
       ['/api/ladder', body => ctl.reorder(body.order)],
+      ['/api/ladder-membership', body => ctl.changeLadder(body)],
+      ['/api/model-catalog-refresh', async body => ctl.updateModelCatalog(body.provider,await runners.discoverModels(body.provider))],
       ['/api/probe', body => runners.probe(body.id, body.model)],
       ['/api/archive', body => ctl.archive(body.id, body.archived)],
       ['/api/candidate', body => ctl.registerCandidate(body.id, body.planRev, body.revision, body.evidence)],

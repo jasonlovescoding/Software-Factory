@@ -909,6 +909,64 @@ async function reorderTicket(id, target) {
   catch(error) { modalError($('ladderStatus'),error); }
 }
 
+async function changeLadder(actionName,id) {
+  try {
+    ticketOrder=await api('ladder-membership',{action:actionName,id});
+    renderTickets();
+    renderDispatch(await api('dispatch'));
+    $('ladderStatus').textContent='';
+    return true;
+  } catch(error) { modalError($('ladderStatus'),error);return false; }
+}
+
+function openLadderPool() {
+  const pool=$('ladderPool');
+  pool.hidden=!pool.hidden;
+  $('addLadderTicket').setAttribute('aria-expanded',String(!pool.hidden));
+  if(pool.hidden) return;
+  pool.replaceChildren();
+  const provider=add(add(pool,'label','服务商'),'select','');
+  provider.setAttribute('aria-label','服务商');
+  for(const [id,item] of Object.entries(catalog.providers)) add(provider,'option',item.label).value=id;
+  provider.value='siliconflow';
+  const filter=add(add(pool,'label','搜索模型'),'input','');
+  filter.type='search';
+  const model=add(add(pool,'label','可新增模型'),'select','');
+  model.setAttribute('aria-label','可新增模型');
+  const refreshDirectory=action(pool,'刷新服务商目录',async()=>{
+    const selected=provider.value;
+    refreshDirectory.disabled=true;
+    $('ladderStatus').textContent='正在查询 '+providerName(selected)+' 的模型目录…';
+    try {
+      catalog=await api('model-catalog-refresh',{provider:selected});
+      renderPool();
+      const count=catalog.tickets.filter(item=>item.provider===selected && item.discovered && !ticketOrder.includes(item.id)).length;
+      $('ladderStatus').textContent=providerName(selected)+' 目录已刷新，候选池有 '+count+' 项来自服务商。';
+    } catch(error) {
+      modalError($('ladderStatus'),error);
+    } finally {
+      refreshDirectory.disabled=!['siliconflow','deepseek'].includes(provider.value);
+    }
+  });
+  const submit=action(pool,'加入梯度',async()=>{
+    if(await changeLadder('add',model.value)) renderPool();
+  },true);
+  function renderPool() {
+    model.replaceChildren();
+    const query=filter.value.trim().toLowerCase();
+    const choices=catalog.tickets.filter(item=>item.provider===provider.value && !ticketOrder.includes(item.id) &&
+      (item.label+' '+item.model).toLowerCase().includes(query));
+    for(const item of choices) add(model,'option',item.label+' · '+item.model+(item.discovered?'（服务商目录）':'')).value=item.id;
+    if(!choices.length) add(model,'option',query?'没有匹配的候选':'此服务商暂无可新增模型').value='';
+    submit.disabled=!choices.length;
+    refreshDirectory.disabled=!['siliconflow','deepseek'].includes(provider.value);
+  }
+  provider.onchange=()=>{filter.value='';renderPool();};
+  filter.oninput=renderPool;
+  renderPool();
+  provider.focus();
+}
+
 function renderTickets() {
   const board=$('ladder');
   board.replaceChildren();
@@ -941,6 +999,13 @@ function renderTickets() {
       move.setAttribute('aria-label',label+' '+ticket.label);
       move.disabled=!ticketOrder[index+delta];
     }
+    const remove=action(moves,'移出',async()=>{
+      if(await changeLadder('remove',id) && !$('ladderPool').hidden) {
+        $('ladderPool').hidden=true;
+        openLadderPool();
+      }
+    });
+    remove.setAttribute('aria-label','移出 '+ticket.label);
   }
 }
 
@@ -1027,6 +1092,7 @@ if (typeof document !== 'undefined') {
     $('usageDialog').showModal();
   };
   $('probeAll').onclick=()=>checkTickets(true);
+  $('addLadderTicket').onclick=openLadderPool;
   $('settings').onclick=async()=>{
     try {
       [connections,catalog,ticketOrder]=await Promise.all([api('connections'),api('catalog'),api('ladder')]);

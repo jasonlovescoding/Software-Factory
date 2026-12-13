@@ -6,11 +6,27 @@ import { openController, modelTickets } from '../src/controller.mjs';
 test('model catalog, ordered tickets and role selections agree',()=>{
   const ctl=openController(':memory:',()=>{});
   try {
-    const preferred=modelTickets.map(item=>item.id).reverse();
+    const preferred=ctl.ladder().reverse();
     assert.deepEqual(ctl.reorder(preferred),preferred);
     assert.deepEqual(ctl.ladder(),preferred);
     assert.throws(()=>ctl.reorder(preferred.slice(1)));
     assert.throws(()=>ctl.configureDispatch({roles:{actor:{provider:'deepseek',model:'gpt-6.2-sol'}}}));
+  } finally {ctl.close();}
+});
+
+test('model pool adds once, protects role references and removes a model without changing snapshots',()=>{
+  const ctl=openController(':memory:',()=>{});
+  try {
+    assert.ok(modelTickets.some(item=>item.id==='sf-qwen35' && item.provider==='siliconflow'));
+    assert.ok(!ctl.ladder().includes('sf-qwen35'));
+    ctl.changeLadder({action:'add',id:'sf-qwen35'});
+    assert.throws(()=>ctl.changeLadder({action:'add',id:'sf-qwen35'}),/已在梯度/);
+    const run=ctl.submit({title:'Frozen list',design:'Check registry',mode:'live'},[{id:'deepseek',model:'deepseek-flash'}]);
+    assert.throws(()=>ctl.changeLadder({action:'remove',id:'deepseek'}),/仍使用/);
+    ctl.changeLadder({action:'remove',id:'sf-qwen35'});
+    assert.ok(!ctl.ladder().includes('sf-qwen35'));
+    assert.ok(ctl.get(run.id).ticketOrder.some(item=>item.id==='sf-qwen35'));
+    assert.throws(()=>ctl.reorder([...ctl.ladder(),'sf-qwen35']),/每张票卡/);
   } finally {ctl.close();}
 });
 
@@ -26,6 +42,44 @@ test('probe checks authenticated catalog without running inference',async()=>{
   assert.equal((await runners.probe('deepseek','absent')).state,'warning');
   code=401;
   assert.equal((await runners.probe('deepseek','deepseek-flash')).state,'error');
+});
+
+test('authenticated catalog refresh filters chat models and lets users add a deduplicated model explicitly',async()=>{
+  let models=['Qwen/Qwen3.5-35B-A3B','test/chat-model','test/chat-model'];
+  const runners=createRunners({fetcher:async(url,options)=>{
+    if (url.includes('siliconflow')) {
+      assert.equal(url,'https://api.siliconflow.cn/v1/models?type=text&sub_type=chat');
+      assert.equal(options.headers.Authorization,'Bearer fixture-key');
+      return Response.json({data:models.map(id=>({id}))});
+    }
+    assert.equal(url,'https://api.deepseek.com/models');
+    return Response.json({data:[{id:'deepseek-v4-pro',name:'DeepSeek V4 Pro',output_modalities:['text']},
+      {id:'not-chat',output_modalities:['audio']}]});
+  }});
+  await assert.rejects(runners.discoverModels('siliconflow'),/API Key/);
+  await assert.rejects(runners.discoverModels('codex'),/不支持/);
+  runners.configure('siliconflow',{key:'fixture-key'});
+  runners.configure('deepseek',{key:'fixture-key'});
+  const ctl=openController(':memory:',runners.run);
+  try {
+    const prior=ctl.ladder();
+    const first=ctl.updateModelCatalog('siliconflow',await runners.discoverModels('siliconflow'));
+    assert.deepEqual(ctl.ladder(),prior);
+    assert.equal(first.tickets.filter(ticket=>ticket.model==='Qwen/Qwen3.5-35B-A3B').length,1);
+    const candidates=first.tickets.filter(ticket=>ticket.model==='test/chat-model');
+    assert.equal(candidates.length,1);
+    const ticket=candidates[0];
+    ctl.changeLadder({action:'add',id:ticket.id});
+    ctl.configureDispatch({roles:{actor:{ticket:ticket.id,provider:ticket.provider,model:ticket.model}}});
+    const {id}=ctl.submit({title:'Discovered model',design:'Validate catalog route',mode:'live'},runners.list());
+    assert.equal(ctl.get(id).policy.roles.actor.model,'test/chat-model');
+    models=[];
+    ctl.updateModelCatalog('siliconflow',await runners.discoverModels('siliconflow'));
+    assert.ok(ctl.ladder().includes(ticket.id));
+    assert.ok(ctl.modelCatalog().tickets.some(item=>item.id===ticket.id));
+    const deepseek=await runners.discoverModels('deepseek');
+    assert.deepEqual(deepseek,[{model:'deepseek-v4-pro',label:'DeepSeek V4 Pro'}]);
+  } finally {ctl.close();}
 });
 test('routes lighter tasks, delegates below the role ceiling, and counts every request',async()=>{
   const calls=[];
