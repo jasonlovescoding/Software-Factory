@@ -102,6 +102,14 @@ export function summarizeUsage(runs) {
     tasks:tasks.sort((a,b)=>(b.total ?? -1)-(a.total ?? -1))};
 }
 
+export function budgetStatus(stats, budget) {
+  if (!budget) return null;
+  if (stats.total >= budget) return {label:'已触线', tone:'attention'};
+  if (stats.total === null) return {label:'未上报', tone:'muted'};
+  if (stats.withTotal < stats.calls) return {label:'已知值未触线 · 数据不全', tone:'muted'};
+  return {label:'未触线', tone:'muted'};
+}
+
 export function observedColumns(rows, columns) {
   return columns.filter(({key})=>rows.some(row=>row[key]!=null));
 }

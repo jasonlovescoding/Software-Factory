@@ -227,7 +227,7 @@ test('saving the ladder atomically migrates global role defaults and ceilings by
     const previousRole=ctl.settings().roles.critic;
     const oldDefault=previous.indexOf('sol-low');
     const oldCeiling=previous.indexOf('sol-high');
-    ctl.configureDispatch({roles:{critic:{...previousRole,model:'gpt-6.2-sol',ticket:'sol-low',ceiling:'sol-high'}}});
+    ctl.configureDispatch({roles:{critic:{...previousRole,model:'gpt-6.2-sol',ticket:'sol-low',ceiling:'sol-high'}},taskTokenBudget:100000});
     const original=ctl.submit({title:'Historical',design:'Frozen routing',mode:'live'},[{id:'codex',model:'gpt-6.2-sol'}]);
     const next=['deepseek','siliconflow'];
     ctl.replaceLadder({previous,order:next});
@@ -239,6 +239,77 @@ test('saving the ladder atomically migrates global role defaults and ceilings by
     assert.equal(critic.provider,selected.provider);
     assert.equal(critic.model,selected.model);
     assert.equal(critic.effort,selected.effort);
+    assert.equal(policy.taskTokenBudget,100000);
     assert.equal(ctl.get(original.id).policy.roles.critic.ticket,'sol-low');
+  } finally {ctl.close();}
+});
+
+test('Actor at its round cap hands its report to Critic through normal review',async()=>{
+  const runner=Object.assign(async(phase,context)=>{
+    if (phase==='planner') return {plan:'# Plan',tasks:[{id:'first',title:'First',instruction:'Collect',criteria:'Evidence'}]};
+    if (phase==='actor') return {report:'Saved evidence',request:{turnsCompleted:1},usage:{total_tokens:300}};
+    assert.equal(context.task.report,'Saved evidence');
+    assert.deepEqual(context.actorProtection,{kind:'rounds',limit:1});
+    return {accepted:true,reason:'Verified'};
+  },{available:()=>true});
+  const ctl=openController(':memory:',runner);
+  try {
+    ctl.configureDispatch({roles:{actor:{protection:{rounds:1,tokens:100}}}});
+    const run=ctl.submit({title:'Protection',design:'Test handoff',mode:'live'},[]);
+    await ctl.drain();
+    const result=ctl.get(run.id);
+    const task=result.plans.at(-1).tasks[0];
+    assert.equal(task.state,'accepted');
+    assert.equal(task.redoes,0);
+    assert.equal(task.attempts[0].usage.total_tokens,300);
+    assert.ok(task.attempts[0].startedAt && task.attempts[0].finishedAt);
+  } finally {ctl.close();}
+});
+
+test('Critic protection preserves Actor evidence and informs Planner without a redo',async()=>{
+  const runner=Object.assign(async(phase,context)=>{
+    if (phase==='planner' && context.failures?.length) {
+      assert.match(context.failures[0].postMortem,/Critic 未完成独立评审/);
+      assert.match(context.failures[0].postMortem,/Saved evidence/);
+      return {needsDesign:'Decide review scope'};
+    }
+    if (phase==='planner') return {plan:'# Plan',tasks:[{id:'first',title:'First',instruction:'Collect',criteria:'Evidence'}]};
+    if (phase==='actor') return {report:'Saved evidence'};
+    return {accepted:true,reason:'Unfinished',request:{turnsCompleted:1}};
+  },{available:()=>true});
+  const ctl=openController(':memory:',runner);
+  try {
+    ctl.configureDispatch({roles:{critic:{protection:{rounds:1}}}});
+    const run=ctl.submit({title:'Review guard',design:'Test replan',mode:'live'},[]);
+    await ctl.drain();
+    const result=ctl.get(run.id);
+    assert.equal(result.state,'needs_design');
+    assert.equal(result.plans[0].tasks[0].redoes,0);
+  } finally {ctl.close();}
+});
+
+test('Planner wall limit is a precise Designer escalation',async()=>{
+  const runner=Object.assign(async(_phase,_context,{},{signal}={})=>{
+    await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  },{available:()=>true});
+  const ctl=openController(':memory:',runner);
+  const keepAlive=setInterval(()=>{},100);
+  try {
+    ctl.configureDispatch({roles:{planner:{protection:{seconds:1}}}});
+    const run=ctl.submit({title:'Wall guard',design:'Wait',mode:'live'},[]);
+    await ctl.drain();
+    const result=ctl.get(run.id);
+    assert.equal(result.state,'needs_design');
+    assert.equal(result.plannerAttempts[0].diagnostic.code,'execution-protection-time');
+  } finally {clearInterval(keepAlive);ctl.close();}
+});
+
+test('accepts a node redo limit above three for both live and fixed runs',()=>{
+  const ctl=openController(':memory:',()=>{});
+  try {
+    assert.equal(ctl.configureDispatch({maxRedoes:6}).maxRedoes,6);
+    assert.equal(ctl.submit({title:'Live',design:'Check redo settings',mode:'live'},[]).maxRedoes,6);
+    assert.equal(ctl.submit({title:'Fixed',design:'Check redo settings',mode:'fixed',maxRedoes:6}).maxRedoes,6);
+    assert.throws(()=>ctl.configureDispatch({maxRedoes:-1}),/预算/);
   } finally {ctl.close();}
 });

@@ -1,4 +1,4 @@
-import { countRequests, modelRequests, summarizeUsage, observedColumns } from './usage.mjs';
+import { countRequests, modelRequests, summarizeUsage, observedColumns, budgetStatus } from './usage.mjs';
 import { feedbackActions, taskDeliveries } from '../src/task-artifacts.mjs';
 const $ = id => document.getElementById(id);
 const states = {
@@ -29,6 +29,7 @@ let listIndex = 0, candidateEnabled = false;
 let runtime = {}, runtimeRequest;
 let runs = [], connections = [], selected, previousId, viewedRev, fingerprint = '', requestVersion = 0;
 const selectedRun = () => runs.find(item => item.id === selected);
+let featurePane='progress';
 let initialTaskLink=new URLSearchParams(globalThis.location?.search);
 const roleLabels={planner:'Planner',actor:'Actor',critic:'Critic'};
 const dispatchRev=run=>run.dispatchRev ?? 1;
@@ -86,11 +87,12 @@ function showError(error) {
 async function refresh(force = false) {
   const request = ++requestVersion;
   runtimeRequest ??= api('runtime').catch(()=>({}));
-  const [data,instance]=await Promise.all([api('runs'),runtimeRequest]);
+  const [data,instance,policy]=await Promise.all([api('runs'),runtimeRequest,api('dispatch').catch(()=>null)]);
   runtime=instance;
   if (request !== requestVersion) return;
   $('health').textContent = runtime.feedbackDemo ? '洛阳案例 · 反馈演示' : runtime.readOnly ? '只读快照' : 'Controller 在线';
-  const next = JSON.stringify([data,Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
+  taskTokenBudget=policy?.taskTokenBudget ?? taskTokenBudget;
+  const next = JSON.stringify([data,taskTokenBudget,Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
   if (!force && next === fingerprint) return;
   fingerprint = next;
   runs = data;
@@ -101,7 +103,6 @@ async function refresh(force = false) {
   if (!selectedRun()) selected = undefined;
   render();
   if(linkedTask) showTask(linkedTask,linkedRun);
-  if ($('usageDialog').open) renderUsageDialog();
 }
 
 export function latestCriticReview(task) {
@@ -159,6 +160,8 @@ function taskUsage(panel,task,run) {
   const text='输入 '+tokenNumber(stats.input)+' · 缓存命中 '+tokenNumber(stats.cached)+' · 输出 '+tokenNumber(stats.output)+
     ' · 合计 '+tokenNumber(stats.total)+' token · '+stats.withTotal+'/'+stats.calls+' 次有计数';
   add(panel,'p',text,'muted');
+  const budget=budgetStatus(stats,taskTokenBudget);
+  if (budget) add(panel,'p','观察预算 '+tokenNumber(taskTokenBudget)+' token · '+budget.label,'budget-'+budget.tone);
   const indicators=observedColumns([stats],telemetryColumns);
   if(indicators.length) add(panel,'p',indicators.map(({key,label,format=tokenNumber})=>
     label+' '+(key==='durationMs'?elapsed(stats):format(stats[key]))).join(' · '),'muted');
@@ -172,16 +175,9 @@ function taskUsage(panel,task,run) {
   }
 }
 
-let usageFilter='';
-function renderUsageDialog() {
-  const root=$('usageContent');
-  root.replaceChildren();
-  const selector=add(add(root,'label','统计范围'),'select','');
-  add(selector,'option','当前实例 · 全部 Feature 与历史设计').value='';
-  for (const run of runs) add(selector,'option',run.title+' · 设计 rev '+run.designRev).value=run.id;
-  selector.value=usageFilter;
-  selector.onchange=()=>{usageFilter=selector.value;renderUsageDialog();};
-  const result=summarizeUsage(usageFilter ? runs.filter(run=>run.id===usageFilter) : runs);
+let taskTokenBudget=0;
+function renderUsageBreakdown(root,run) {
+  const result=summarizeUsage([run]);
   add(root,'p','已知 '+tokenNumber(result.total.total)+' token · '+result.total.withTotal+'/'+result.total.calls+' 次有计数','usage-rollup');
   add(root,'h3','各服务商实际分工');
   add(root,'p','默认派工按各次调用的角色配置计算。实际派工含工单覆盖、返工、子任务与续答。已知默认档 '+result.expectedKnown+'/'+result.total.calls+' 次。','muted');
@@ -222,14 +218,20 @@ function renderUsageDialog() {
   }
   add(root,'h3','任务用量排行');
   add(root,'p','按已知 token 降序排列。倍数以记录完整的任务中位数为基准，优先用同计划；样本不足时用当前统计范围。≥ 表示仍有调用缺计数。','muted');
-  const taskElapsed=elapsedColumns(result.tasks);
-  const tasks=usageTable(root,['任务','Feature / 版本','调用','已知 token','有计数','较中位数',...taskElapsed.map(({label})=>label)]);
+  const taskTelemetry=observedColumns(result.tasks,telemetryColumns.filter(({key})=>['durationMs','turnsCompleted'].includes(key)));
+  if (taskTokenBudget) {
+    const reached=result.tasks.filter(task=>budgetStatus(task,taskTokenBudget).tone==='attention').length;
+    add(root,'p','观察预算 '+tokenNumber(taskTokenBudget)+' token / 工单 · '+reached+' 张已触线 · 不暂停派工','usage-budget');
+  }
+  const tasks=usageTable(root,['任务','Feature / 版本','调用','已知 token','有计数','较中位数',...taskTelemetry.map(({label})=>label),...(taskTokenBudget?['预算观察']:[])]);
   for(const item of result.tasks){
     const row=add(tasks,'tr','');
-    action(add(row,'td',''),item.task.title,()=>{$('usageDialog').close();showTask(item.task,item.run);});
+    action(add(row,'td',''),item.task.title,()=>showTask(item.task,item.run));
     add(row,'td',item.run.title+' · 设计 '+item.run.designRev+' / 计划 '+item.plan.rev);
     const ratio=item.median && item.total!==null ? (item.withTotal===item.calls?'':'≥ ')+(item.total/item.median).toFixed(1)+'×'+(item.reference==='scope'?' · 范围':'') : '—';
-    for(const value of [item.calls,tokenNumber(item.total),item.withTotal+'/'+item.calls,ratio,...(taskElapsed.length?[elapsed(item)]:[])]) add(row,'td',String(value));
+    for(const value of [item.calls,tokenNumber(item.total),item.withTotal+'/'+item.calls,ratio,...taskTelemetry.map(({key})=>key==='durationMs'?elapsed(item):tokenNumber(item[key]))]) add(row,'td',String(value));
+    const budget=budgetStatus(item,taskTokenBudget);
+    if (budget) add(row,'td',budget.label,'budget-'+budget.tone);
   }
   if (!result.total.calls) add(root,'p','当前范围暂无模型调用。','muted');
   const notes=['缓存命中包含在输入中。'];
@@ -466,8 +468,48 @@ function showTask(task, run) {
   $('detail').showModal();
 }
 
-function drawGraph(parent, run, plan) {
-  const scroller = add(parent,'div','','pipeline');
+function swarmUsage(parent,attempts,phase,run) {
+  const agent=add(parent,'div','','swarm-usage');
+  add(agent,'span',roleLabels[phase],'swarm-role');
+  const roleAttempts=attempts.filter(item=>item.phase===phase && !['operator','fixed'].includes(item.provider));
+  const attempt=roleAttempts.at(-1);
+  const limits=attempt?.protection ?? {};
+  const stats=countRequests(modelRequests(attempt ? [attempt] : [],run));
+  const mainRounds=[attempt?.request,attempt?.delegation?.continuationRequest].map(item=>item?.turnsCompleted).filter(Number.isInteger);
+  const swarmWall=attempt?.startedAt && (attempt.finishedAt || attempt.status==='running');
+  const metrics=[
+    ['Token',stats.total,limits.tokens,tokenNumber],
+    ['耗时',swarmWall ? Math.max(0,(Date.parse(attempt.finishedAt ?? new Date().toISOString())-Date.parse(attempt.startedAt))/1000) : null,limits.seconds,
+      value=>value==null?'—':value.toFixed(1)+' 秒'],
+    ['主会话轮次',mainRounds.length ? mainRounds.reduce((sum,value)=>sum+value,0) : null,limits.rounds,tokenNumber],
+  ];
+  for (const [label,value,limit,format] of metrics) {
+    const metric=add(agent,'span','','swarm-metric');
+    const number=add(metric,'span',format(value)+(limit?' / '+format(limit):''),'swarm-number');
+    if (label==='耗时' && swarmWall && !attempt.finishedAt) {
+      number.dataset.wallStart=attempt.startedAt;
+      number.dataset.wallLimit=limit ?? 0;
+    }
+    add(metric,'span',label,'swarm-label');
+    metric.append(number);
+    if (limit && value!==null) {
+      const bar=add(metric,'progress','');
+      bar.max=limit;
+      bar.value=Math.min(value,limit);
+      bar.setAttribute('aria-label',roleLabels[phase]+' '+label);
+      if (number.dataset.wallStart) bar.dataset.wallLive='';
+    }
+  }
+  if (roleAttempts.length>1) {
+    const total=countRequests(modelRequests(roleAttempts,run));
+    add(agent,'span',roleAttempts.length+' 次执行 · 累计 '+tokenNumber(total.total)+' token','swarm-history');
+  }
+  if (stats.calls>stats.withTotal) add(agent,'span',stats.withTotal+'/'+stats.calls+' 次请求有 Token','swarm-history');
+  if (attempt?.delegation?.request?.turnsCompleted!=null) add(agent,'span','子代理 '+attempt.delegation.request.turnsCompleted+' 轮','swarm-history');
+}
+
+function drawGraph(parent, run, plan, usage=false) {
+  const scroller = add(parent,'div','','pipeline'+(usage?' usage-pipeline':''));
   const board = add(scroller,'div','','board');
   const canvas = add(board,'canvas','');
   canvas.setAttribute('aria-hidden','true');
@@ -493,6 +535,10 @@ function drawGraph(parent, run, plan) {
       const blocked = task.state === 'ready' && task.deps.some(id => byId.get(id).state !== 'accepted');
       card.dataset.state=blocked?'blocked':task.state;
       add(card,'small',states[card.dataset.state]);
+      if (usage && task.id!=='audit') {
+        swarmUsage(card,task.attempts,'actor',run);
+        swarmUsage(card,task.attempts,'critic',run);
+      }
       if (task.deps.length) card.title = '依赖 ' + task.deps.join('、');
       cards.set(task.id,card);
     }
@@ -568,6 +614,15 @@ function renderIndex(content) {
   }
 }
 
+function renderPlanPicker(panel,run,plan) {
+  if (!plan) return;
+  const select=add(add(panel,'div','','toolbar'),'select','');
+  select.setAttribute('aria-label','计划版本');
+  for (const item of run.plans) add(select,'option','Plan rev '+item.rev).value=item.rev;
+  select.value=plan.rev;
+  select.onchange=()=>{ viewedRev=Number(select.value); render(); };
+}
+
 function render() {
   const content = $('content');
   content.replaceChildren();
@@ -589,6 +644,24 @@ function render() {
   add(meter,'span',summary.total.withTotal+' / '+summary.total.calls+' 次');
   add(meter,'small','派工上限');
   add(meter,'span',run.calls+' / '+run.maxCalls);
+  const tabs=add(content,'nav','','switcher feature-panes');
+  for (const [key,label] of [['progress','任务进展'],['usage','用量统计']]) {
+    const tab=action(tabs,label,()=>{ featurePane=key; render(); });
+    tab.setAttribute('aria-pressed',String(featurePane===key));
+  }
+  const usagePlan=run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
+  if (featurePane==='usage') {
+    const panel=add(content,'section','','panel feature-usage-panel');
+    const planner=add(panel,'section','','planner-usage');
+    swarmUsage(planner,run.plannerAttempts,'planner',run);
+    add(panel,'p','节点显示最近一次执行。Token 含子代理与续答。耗时按实际派工到结束计算，历史记录缺时间戳时留空。','muted');
+    renderPlanPicker(panel,run,usagePlan);
+    if (usagePlan) drawGraph(panel,run,usagePlan,true);
+    const breakdown=add(panel,'details','','usage-breakdown');
+    add(breakdown,'summary','按服务商、模型与任务查看明细');
+    renderUsageBreakdown(add(breakdown,'div','','usage-content'),run);
+    return;
+  }
   const side=add(content,'aside','','inspector');
   const inbox=add(side,'section','','panel inbox');
   const handoff=candidateHandoff(run,runtime);
@@ -689,12 +762,7 @@ function render() {
     const panel = add(content,'section','','panel');
     panel.classList.add('graph-panel');
     add(panel,'h2','任务流水线');
-    const versions = add(panel,'div','','toolbar');
-    const select = add(versions,'select','');
-    select.setAttribute('aria-label','计划版本');
-    for (const item of run.plans) add(select,'option','Plan rev '+item.rev).value=item.rev;
-    select.value=plan.rev;
-    select.onchange=()=>{ viewedRev=Number(select.value); render(); };
+    renderPlanPicker(panel,run,plan);
     drawGraph(panel,run,plan);
     documentArtifact(documents,'plan.md',plan.markdown,run.id+'/'+plan.rev+'/plan.md');
     documentArtifact(documents,'orchestration.md',plan.orchestration,run.id+'/'+plan.rev+'/orchestration.md');
@@ -852,9 +920,20 @@ if (typeof document !== 'undefined') {
 function renderDispatch(policy) {
   const fields = $('dispatchFields');
   fields.replaceChildren();
+  const protection=$('executionSettings');
+  protection.replaceChildren();
+  taskTokenBudget=policy.taskTokenBudget ?? 0;
+  add(protection,'h3','执行保护');
+  const guards=add(protection,'div','','dispatch-controls');
+  const protectionRows=usageTable(protection,['角色','时间限制','轮次限制','Token 限制']);
+  const advanced=add(protection,'details','','dispatch-advanced');
+  add(advanced,'summary','高级设置 · 派工次数保护');
+  add(advanced,'p','以下上限仍会暂停派工，用于防止控制器重复派发。','muted');
+  const limits=add(advanced,'div','','dispatch-controls');
   const numeric = (parent, label, value, min, max) => {
     const input = add(add(parent,'label',label),'input','');
-    Object.assign(input,{type:'number',required:true,min,max,value});
+    Object.assign(input,{type:'number',required:true,min,value});
+    if (max!==undefined) input.max=max;
     return input;
   };
   const roles = Object.entries(policy.roles).map(([phase, role]) => {
@@ -879,24 +958,38 @@ function renderDispatch(policy) {
     };
     ceiling.onchange=update;
     update();
-    const limit=numeric(group,'角色调用上限',role.maxCalls,1,40);
+    const limit=numeric(limits,roleLabels[phase]+' 派工上限',role.maxCalls,1,40);
+    const row=add(protectionRows,'tr','');
+    add(row,'th',roleLabels[phase]);
+    const seconds=numeric(add(row,'td',''),'秒',role.protection?.seconds ?? 0,0,3600);
+    const rounds=numeric(add(row,'td',''),'主会话轮次',role.protection?.rounds ?? 0,0,100);
+    const tokens=numeric(add(row,'td',''),'仅观察',role.protection?.tokens ?? 0,0,100_000_000);
+    seconds.setAttribute('aria-label',roleLabels[phase]+' 时间限制');
+    rounds.setAttribute('aria-label',roleLabels[phase]+' 轮次限制');
+    tokens.setAttribute('aria-label',roleLabels[phase]+' Token 限制');
     return [phase,()=>{
       const ticket=available.find(item=>item.id===model.value);
-      return {provider:ticket.provider,model:ticket.model,effort:ticket.effort,ticket:ticket.id,ceiling:ceiling.value,maxCalls:Number(limit.value)};
+      return {provider:ticket.provider,model:ticket.model,effort:ticket.effort,ticket:ticket.id,ceiling:ceiling.value,maxCalls:Number(limit.value),
+        protection:{seconds:Number(seconds.value),rounds:Number(rounds.value),tokens:Number(tokens.value)}};
     }];
   });
-  const total=numeric(fields,'每个 Feature 版本的总调用上限',policy.maxCalls,1,40);
-  const task=numeric(fields,'单任务调用上限（Actor 和 Critic 合计）',policy.taskCalls,1,40);
-  const redoes=numeric(fields,'单任务最多返工次数',policy.maxRedoes,0,3);
+  const total=numeric(limits,'每个 Feature 版本总派工上限',policy.maxCalls,1,40);
+  const task=numeric(limits,'单工单派工上限（Actor 与 Critic）',policy.taskCalls,1,40);
+  const redoes=numeric(guards,'每节点返工上限',policy.maxRedoes,0);
+  add(guards,'p','Critic 退回后，允许 Actor 按评审意见再次执行的次数。','muted');
+  protection.insertBefore(guards,advanced);
+  const help=add(protection,'p','每次角色执行单独计数，填 0 关闭该项。轮次只在执行器能上报时检查。Token 仅观察，含子代理与续答。','muted');
+  protection.insertBefore(help,advanced);
   $('dispatchForm').onsubmit=async event=>{
     event.preventDefault();
     const message=$('dispatchMessage');
     try {
-      await api('dispatch',{
+      const saved=await api('dispatch',{
         roles:Object.fromEntries(roles.map(([phase,read])=>[phase,read()])),
         maxCalls:Number(total.value),taskCalls:Number(task.value),maxRedoes:Number(redoes.value),
       });
-      message.textContent='已保存。新 Feature 和新的设计版本会使用此设置；已有 Feature 可在详情中选择「调整后续派工」。';
+      taskTokenBudget=saved.taskTokenBudget;
+      message.textContent='已保存。新 Feature 使用该配置；已有 Feature 可选择「调整后续派工」。';
     } catch(error) { modalError(message,error); }
   };
 }
@@ -1210,7 +1303,7 @@ function renderSettings() {
   }
 }
 if (typeof document !== 'undefined') {
-  $('home').onclick=()=>{selected=undefined; viewedRev=undefined; render();};
+  $('home').onclick=()=>{selected=undefined; viewedRev=undefined; featurePane='progress'; render();};
   for (const tab of $('settingsTabs').querySelectorAll('button')) {
     tab.onclick=()=>{
       for (const item of $('settingsTabs').querySelectorAll('button')) item.setAttribute('aria-pressed',String(item===tab));
@@ -1220,11 +1313,6 @@ if (typeof document !== 'undefined') {
     };
   }
   $('create').onclick=()=>showSubmission();
-  $('usage').onclick=()=>{
-    usageFilter='';
-    renderUsageDialog();
-    $('usageDialog').showModal();
-  };
   $('probeAll').onclick=()=>checkTickets(true);
   $('addLadderTicket').onclick=openLadderPool;
   $('saveLadder').onclick=saveLadder;
@@ -1248,5 +1336,14 @@ if (typeof document !== 'undefined') {
   };
   for (const button of document.querySelectorAll('[data-close]')) button.onclick=()=>$(button.dataset.close).close();
   refresh().catch(showError);
+  setInterval(()=>{
+    for (const number of document.querySelectorAll('[data-wall-start]')) {
+      const seconds=Math.max(0,(Date.now()-Date.parse(number.dataset.wallStart))/1000);
+      const limit=Number(number.dataset.wallLimit);
+      number.textContent=seconds.toFixed(1)+' 秒'+(limit?' / '+limit.toFixed(1)+' 秒':'');
+      const bar=number.parentElement.querySelector('[data-wall-live]');
+      if (bar) bar.value=Math.min(seconds,limit);
+    }
+  },1000);
   setInterval(()=>refresh().catch(error=>{ $('health').textContent='连接中断'; showError(error); }),1600);
 }

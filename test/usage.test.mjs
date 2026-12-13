@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizedUsage, summarizeUsage, observedColumns } from '../web/usage.mjs';
+import { normalizedUsage, summarizeUsage, observedColumns, budgetStatus } from '../web/usage.mjs';
 
 test('counts input once and preserves unknown token totals',()=>{
   assert.deepEqual(normalizedUsage({input_tokens:120,cached_input_tokens:90,output_tokens:35,reasoning_output_tokens:15}),
@@ -64,4 +64,13 @@ test('same Planner model and effort aggregate, distinct efforts produce separate
   ]}]);
   assert.deepEqual(roleModels.map(row=>[row.effort,row.calls]),[['medium',2],['low',1]]);
   assert.deepEqual(roles.map(row=>[row.phase,row.calls]),[['planner',3]]);
+});
+
+test('observation distinguishes confirmed threshold hits from incomplete or missing usage',()=>{
+  const budget=100;
+  assert.equal(budgetStatus({total:100,withTotal:1,calls:2},budget).label,'已触线');
+  assert.equal(budgetStatus({total:40,withTotal:1,calls:2},budget).label,'已知值未触线 · 数据不全');
+  assert.equal(budgetStatus({total:null,withTotal:0,calls:2},budget).label,'未上报');
+  assert.equal(budgetStatus({total:0,withTotal:2,calls:2},budget).label,'未触线');
+  assert.equal(budgetStatus({total:200,withTotal:2,calls:2},0),null);
 });

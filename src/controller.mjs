@@ -61,13 +61,20 @@ function dispatchPolicy(input = {}, available=modelTickets) {
     const effort = role.effort || (levels.length ? (levels.includes(defaultEffort) ? defaultEffort : levels[0]) : null);
     if (effort && !levels.includes(effort) && !optionalEfforts.includes(effort) &&
         !available.some(item=>item.provider===provider && item.model===model && item.effort===effort)) throw new Error('未知推理强度');
-    return [phase, { provider, model, effort, ticket:role.ticket, ceiling:role.ceiling, maxCalls: bounded(role.maxCalls, phase === 'planner' ? 2 : 8, 40, 1) }];
+    const protection={
+      seconds:bounded(role.protection?.seconds,0,3600),
+      rounds:bounded(role.protection?.rounds,0,100),
+      tokens:bounded(role.protection?.tokens,0,100_000_000),
+    };
+    return [phase, { provider, model, effort, ticket:role.ticket, ceiling:role.ceiling, protection,
+      maxCalls: bounded(role.maxCalls, phase === 'planner' ? 2 : 8, 40, 1) }];
   }));
   return {
     roles,
     maxCalls: bounded(input.maxCalls, 10, 40, 1),
     taskCalls: bounded(input.taskCalls, 4, 40, 1),
-    maxRedoes: bounded(input.maxRedoes, 1, 3),
+    taskTokenBudget: bounded(input.taskTokenBudget, 0, 100_000_000),
+    maxRedoes: bounded(input.maxRedoes, 1, Number.MAX_SAFE_INTEGER),
   };
 }
 
@@ -290,7 +297,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       save(run);
       return null;
     }
-    const attempt = { id: randomUUID(), phase, provider, model:profile?.model, effort:profile?.effort, ticket:profile?.id, routingReason, dispatchRev:run.dispatchRev ?? 1, status: 'running' };
+    const protection=run.policy?.roles?.[phase]?.protection;
+    const attempt = { id: randomUUID(), startedAt:new Date().toISOString(), protection, phase, provider, model:profile?.model, effort:profile?.effort, ticket:profile?.id, routingReason, dispatchRev:run.dispatchRev ?? 1, status: 'running' };
     run.calls++;
     if (phase === 'planner') {
       run.plannerInFlight = attempt.id;
@@ -301,7 +309,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if(phase==='actor' && run.steering?.taskId===task.id && run.steering.status==='repair') run.steering.status='repairing';
     }
     save(run);
-    return { id: run.id, phase, provider, profile, attempt: attempt.id, taskId: task?.id, planRev: run.plans.at(-1)?.rev ?? 0 };
+    return { id: run.id, phase, provider, profile, attempt: attempt.id, taskId: task?.id, planRev: run.plans.at(-1)?.rev ?? 0, protection };
   }
 
   function limitScope(run, phase, task, additional = 1, sharedAdditional = additional) {
@@ -336,14 +344,14 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       save(run);
       if (limitScope(run,job.phase,task)) throw new Error(denied);
       run.calls++; trace.calls++; trace.continuationStarted=true; save(run);
-      return runner(job.phase,{...context,choices:[],delegatedEvidence:{error:denied}},job.provider,{signal:job.signal});
+      return runProtected(job,{...context,choices:[],delegatedEvidence:{error:denied}});
     }
     run.calls+=2; trace.calls=2; trace.status='running';
     trace.model=profile.model; trace.effort=profile.effort; trace.provider=profile.provider; trace.helperStarted=true; trace.continuationStarted=false;
     save(run);
     let evidence;
     try {
-      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],mountedSkills:undefined,helperInstruction:instruction},profile.provider,{signal:job.signal});
+      const result=await runProtected(job,{...context,modelProfile:profile,choices:[],mountedSkills:undefined,helperInstruction:instruction},profile.provider);
       trace.usage=result.usage;
       trace.request=result.request;
       evidence={report:required(result.report,'子任务报告',5000)};
@@ -368,7 +376,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     trace.continuationStarted=true;
     parent.delegation=trace; save(latest);
     job.signal?.throwIfAborted();
-    return runner(job.phase,{...context,choices:[],delegatedEvidence:evidence},job.provider,{signal:job.signal});
+    return runProtected(job,{...context,choices:[],delegatedEvidence:evidence});
   }
 
   function reviewedCandidate(run,plan,task) {
@@ -382,6 +390,42 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     return artifact;
   }
 
+  function protectionFailure(kind, limit, metrics={}) {
+    const label=kind==='time' ? '时间限制 '+limit+' 秒' : '轮次限制 '+limit+' 轮';
+    const diagnostic={code:'execution-protection-'+kind,message:'达到'+label};
+    return Object.assign(new Error(diagnostic.message),metrics,{diagnostic});
+  }
+
+  function roleProtectionNotice(phase,message) {
+    return ({
+      actor:'Actor 未能交付可验收产物',
+      critic:'Critic 未完成独立评审，已有产物留给 Planner 裁决',
+      planner:'Planner 未完成规划，等待 Designer 裁决',
+    })[phase]+' · '+message;
+  }
+
+  function runProtected(job, context, provider=job.provider) {
+    if (!job.protection?.seconds) return runner(job.phase,context,provider,{signal:job.signal});
+    return runTimed(job,context,provider,job.protection.seconds);
+  }
+
+  async function runTimed(job, context, provider, seconds) {
+    const remaining=seconds ? seconds*1000-(performance.now()-job.executionStarted) : null;
+    if (remaining!==null && remaining<=0) throw protectionFailure('time',seconds);
+    const deadline=remaining===null ? undefined : AbortSignal.timeout(Math.ceil(remaining));
+    const signal=deadline ? AbortSignal.any([job.signal,deadline]) : job.signal;
+    try {
+      const result=await runner(job.phase,context,provider,{signal});
+      if (deadline?.aborted && !(job.phase==='actor' && result?.report && !result.delegate)) {
+        throw protectionFailure('time',seconds,result);
+      }
+      return deadline?.aborted ? {...result,protectionReached:{kind:'time',limit:seconds}} : result;
+    } catch(error) {
+      if (deadline?.aborted && !job.signal.aborted) throw protectionFailure('time',seconds,{usage:error.usage,request:error.request});
+      throw error;
+    }
+  }
+
   async function execute(job) {
     const start = get(job.id);
     const plan = start.plans.at(-1);
@@ -392,7 +436,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       modelProfile: job.profile, choices:roleChoices(start,job.phase).filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label})), title: start.title, design: start.design, evidence: start.evidence, planRev: job.planRev,
       routingOptions:job.phase==='planner' ? Object.fromEntries(['actor','critic'].map(phase=>[phase,roleChoices(start,phase)
         .filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label}))])) : undefined,
-      task, workOrder:task?.workOrder, reviewArtifact:job.phase==='actor' && task ? latestTaskReview(task) : undefined,
+      task, actorProtection:job.phase==='critic' ? task?.attempts.findLast(item=>item.phase==='actor' && item.status==='finished')?.protectionReached : undefined,
+      workOrder:task?.workOrder, reviewArtifact:job.phase==='actor' && task ? latestTaskReview(task) : undefined,
       userFeedback:task?.userFeedback?.filter(item=>(job.phase==='critic' && item.action==='comment' && !item.deliveredTo) ||
         (job.phase==='actor' && item.action==='modification' && item.id===start.steering?.id)).slice(-8)
         .map(({id,action,note,evidence,version,revision})=>({id,action,note,evidence,version,revision})),
@@ -462,12 +507,21 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           }
         }
       }
-      output = await runner(job.phase, context, job.provider,{signal:job.signal});
+      const limits=job.protection ?? {};
+      job.executionStarted=performance.now();
+      output = await runProtected(job,{...context,executionProtection:limits});
       job.signal?.throwIfAborted();
+      let rounds=output.request?.turnsCompleted ?? 0;
+      if (limits.rounds && rounds>=limits.rounds && output.delegate) throw protectionFailure('rounds',limits.rounds,output);
       if (task && start.lifecycle && output?.delegate) throw new Error('受控工单只允许提交本工单产物或独立评审');
       if (output.delegate && start.ticketOrder && !start.candidateExecution) {
         delegated=true;
-        output = await delegate(job,context,output.delegate,output.usage,output.request);
+        output = await delegate(job,{...context,executionProtection:limits},output.delegate,output.usage,output.request);
+        rounds+=output.request?.turnsCompleted ?? 0;
+      }
+      if (limits.rounds && rounds>=limits.rounds) {
+        if (job.phase!=='actor' || !output.report || output.delegate) throw protectionFailure('rounds',limits.rounds,output);
+        output.protectionReached ??= {kind:'rounds',limit:limits.rounds};
       }
     }
     catch (failure) { error = failure; }
@@ -478,6 +532,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     const currentTask = current?.tasks.find(item => item.id === job.taskId);
     const attempt = job.taskId ? currentTask?.attempts.at(-1) : run.plannerAttempts.at(-1);
     if (attempt?.id !== job.attempt || (current?.rev ?? 0) !== job.planRev) return;
+    attempt.finishedAt=new Date().toISOString();
+    if (output?.protectionReached) attempt.protectionReached=output.protectionReached;
     const usage = error ? error.usage : output?.usage;
     const request=(error ?? output)?.request;
     if (delegated && attempt.delegation?.continuationStarted) {
@@ -526,6 +582,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         captureReferences(run,current,currentTask,attempt,output.references,currentTask.candidateArtifact?.revision);
         currentTask.report=attempt.report=report;
         currentTask.state='submitted';
+        if (attempt.protectionReached) event(run,currentTask.id+' · Actor 达到'+(attempt.protectionReached.kind==='time'?'时间':'轮次')+'限制，当前产物已交 Critic');
       } else {
         const reason=required(output.reason,'审查意见',4000);
         captureReferences(run,current,currentTask,attempt,output.references,context.candidate?.artifact?.revision);
@@ -585,6 +642,21 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       attempt.status = 'error';
       attempt.error = failure.message;
       if (failure.diagnostic) attempt.diagnostic = failure.diagnostic;
+      if (failure.diagnostic?.code.startsWith('execution-protection-')) {
+        const reason=roleProtectionNotice(job.phase,failure.message);
+        if (currentTask) {
+          currentTask.state='failed';
+          currentTask.deliveryFailure={stage:job.phase+' 执行保护',reason};
+          currentTask.postMortem='# '+currentTask.title+'\n\n'+reason;
+        } else {
+          run.state='needs_design';
+          run.notice=reason;
+          if(run.steering?.status==='planning') run.steering.status='design';
+        }
+        event(run,(currentTask ? currentTask.id+' · ' : '')+reason);
+        save(run);
+        return;
+      }
       if (job.phase==='planner' && output!==undefined && !error) {
         attempt.validation={designRev:run.designRev,planRev:job.planRev+1,error:failure.message,structure:plannerStructure(output)};
       }
@@ -809,7 +881,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         candidate:job.phase==='actor' ? {...checkout,base:undefined,editMode:executor.editMode} : {
           artifact:{...executor.evidence(base,task.artifact),integrationRevision:task.integrated.revision,checks:task.integrated.checks},
         }};
-      const output=await runner(job.phase,context,job.provider);
+      job.executionStarted=performance.now();
+      const output=await runProtected(job,{...context,executionProtection:job.protection});
       const current=get(job.id);
       if (current.state!=='integration_conflict' || current.closeout.repair.attempts.at(-1)?.id!==job.attempt) {
         return;
@@ -817,6 +890,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       run=current;
       task=run.closeout.repair;
       attempt=task.attempts.at(-1);
+      attempt.finishedAt=new Date().toISOString();
       attempt.usage=output.usage;
       attempt.request=output.request;
       if(output.delegate || (job.phase==='critic' && output.edits!==undefined)) throw new Error('集成工单响应超出角色权限');
@@ -853,7 +927,9 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       task=run.closeout.repair;
       attempt=task.attempts.at(-1);
       attempt.status='error';
+      attempt.finishedAt=new Date().toISOString();
       attempt.error=error.message;
+      if (error.diagnostic) attempt.diagnostic=error.diagnostic;
       attempt.usage ??= error.usage;
       attempt.request ??= error.request;
       if(error.code==='candidate-proposal-rejected' && task.redoes<run.maxRedoes) {
@@ -976,6 +1052,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           const attempt=target?.attempts.find(item=>item.id===job.attempt);
           if(!attempt || attempt.status!=='running') continue;
           attempt.status='interrupted';
+          attempt.finishedAt=new Date().toISOString();
           attempt.interruptedBy=record.id;
           if(attempt.delegation?.status==='running') {
             const trace=attempt.delegation;
@@ -1058,7 +1135,11 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       return next;
     },
     configureDispatch(input) {
-      const policy = dispatchPolicy(input,tickets());
+      const saved=settings();
+      const roles=Object.fromEntries(phases.map(phase=>[phase,{
+        protection:saved.roles[phase].protection,...input.roles?.[phase],
+      }]));
+      const policy = dispatchPolicy({taskTokenBudget:saved.taskTokenBudget,...input,roles},tickets());
       for (const role of Object.values(policy.roles)) {
         if (role.model && !tickets().some(item => item.provider === role.provider && item.model === role.model)) {
           throw new Error('请从该服务商的模型目录选择模型');
@@ -1103,7 +1184,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       const candidateHead=candidateExecution ? (prior?.candidateHead ?? captureCandidateBase(candidateWorkspace).baseline) : undefined;
       const dispatch = mode === 'live' ? dispatchSnapshot(providers) : {
         policy:null,routes:{planner:'codex',actor:'deepseek',critic:'codex'},
-        maxCalls:bounded(input.maxCalls,40,40,1),maxRedoes:bounded(input.maxRedoes,3,3),
+        maxCalls:bounded(input.maxCalls,40,40,1),maxRedoes:bounded(input.maxRedoes,3,Number.MAX_SAFE_INTEGER),
       };
       if (prior && (prior.archivedAt || list().some(run => run.previousId === prior.id))) throw new Error('请从最新设计修订');
       const run = {

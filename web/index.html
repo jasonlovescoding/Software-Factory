@@ -8,7 +8,7 @@
 <script type="module" src="/app.mjs"></script>
 </head>
 <body>
-<header><div class="brand"><i class="brandmark" aria-hidden="true"></i><strong>Software Factory</strong><span id="health" aria-live="polite">连接中</span></div><div class="header-actions"><button id="usage">用量统计</button><button id="settings">模型与调度</button></div></header>
+<header><div class="brand"><i class="brandmark" aria-hidden="true"></i><strong>Software Factory</strong><span id="health" aria-live="polite">连接中</span></div><div class="header-actions"><button id="settings">模型与调度</button></div></header>
 <main>
   <nav class="rail" aria-label="工作台导航"><button id="home">Feature 工作台</button><span id="crumb"></span><button class="primary" id="create">＋ 新建 Feature</button></nav>
   <section id="workspace">
@@ -32,7 +32,7 @@
 <dialog id="connections">
   <h2>模型与调度</h2>
   <div class="switcher" id="settingsTabs"><button type="button" aria-pressed="true" data-pane="routing">全局调度</button><button type="button" aria-pressed="false" data-pane="services">模型梯度与连接</button></div>
-  <form id="dispatchForm"><h3>全局路由与调用上限</h3><div id="dispatchFields"></div><p id="dispatchMessage" class="message" role="status"></p><button class="primary">保存调度设置</button></form>
+  <form id="dispatchForm"><h3>全局模型路由</h3><div id="dispatchFields"></div><div id="executionSettings"></div><p id="dispatchMessage" class="message" role="status"></p><button class="primary">保存调度设置</button></form>
   <section id="servicesPane" hidden>
     <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。保存时，全局默认模型和最高允许档位按原档位编号对应到新梯度。</p></div><div class="ticket-moves"><button type="button" id="addLadderTicket" aria-expanded="false" aria-controls="ladderPool">新增模型</button><button type="button" id="probeAll">检查连接</button><button type="button" id="discardLadder" disabled>撤销修改</button><button type="button" class="primary" id="saveLadder" disabled>保存梯度</button></div></div>
     <div id="ladderPool" hidden></div>
@@ -41,11 +41,6 @@
     <h3>连接配置</h3><div id="providers"></div>
   </section>
   <div class="actions"><button data-close="connections">关闭</button></div>
-</dialog>
-<dialog id="usageDialog" aria-labelledby="usageTitle">
-  <h2 id="usageTitle">用量统计</h2>
-  <div id="usageContent"></div>
-  <div class="actions"><button data-close="usageDialog">关闭</button></div>
 </dialog>
 <dialog id="detail"><div id="taskDetail"></div><div class="actions"><button data-close="detail">关闭</button></div></dialog>
 </body>

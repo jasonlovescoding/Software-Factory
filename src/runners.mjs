@@ -86,6 +86,8 @@ function promptFor(phase, context) {
       : '',
     context.choices?.length ? 'Optional: request one helper using {"delegate":{"ticket":"one of choices IDs","reason":"why this model and step","instruction":"bounded evidence task"}}. You remain responsible for the final result.' : '',
     phase==='planner' && !context.helperInstruction ? 'Omit task.routing by default. Only override a role when you have a strong, task-specific reason that materially changes expected quality, capability, or cost compared with its global default. Set only the affected role in task.routing (actor or critic) to {"ticket":"model ticket ID","reason":"why this task warrants departing from the global default"} using routingOptions. If uncertain, omit the override. Never repeat the global default as an override. The Controller enforces each role ceiling.' : '',
+    (context.executionProtection?.seconds || context.executionProtection?.rounds) && !context.helperInstruction ?
+      'Execution limits: '+JSON.stringify(context.executionProtection)+'. Prioritize a complete handoff. For Actor, submit any valid current artifact with explicit gaps and evidence before the deadline.' : '',
     context.delegatedEvidence ? 'You have received delegatedEvidence. Finish with the required final JSON; do not delegate again.' : '',
     phase==='planner' && !context.helperInstruction ? plannerContract : '',
     phase==='critic' && context.candidate?.handoffReceipt
