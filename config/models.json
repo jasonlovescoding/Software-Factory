@@ -1,0 +1,69 @@
+{
+  "providers": {
+    "codex": {
+      "label": "Codex CLI",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    "deepseek": {
+      "label": "DeepSeek 官方",
+      "efforts": []
+    },
+    "siliconflow": {
+      "label": "SiliconFlow",
+      "efforts": []
+    },
+    "local": {
+      "label": "本机 HTTP",
+      "efforts": []
+    }
+  },
+  "models": [
+    {
+      "id": "astra",
+      "provider": "codex",
+      "model": "gpt-6.2-astra",
+      "label": "GPT-6.2 Astra"
+    },
+    {
+      "id": "sol",
+      "provider": "codex",
+      "model": "gpt-6.2-sol",
+      "label": "GPT-6.2 Sol"
+    },
+    {
+      "id": "deepseek",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "label": "DeepSeek Flash"
+    },
+    {
+      "id": "sf-deepseek",
+      "provider": "siliconflow",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "label": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "siliconflow",
+      "provider": "siliconflow",
+      "model": "zai-org/GLM-5.3-Flash",
+      "label": "GLM-5.3 Flash"
+    },
+    {
+      "id": "sf-qwen",
+      "provider": "siliconflow",
+      "model": "Qwen/Qwen3.5-9B",
+      "label": "Qwen3.5 9B"
+    },
+    {
+      "id": "local",
+      "provider": "local",
+      "model": "qwen3.5:4b",
+      "label": "Qwen3.5 4B"
+    }
+  ]
+}

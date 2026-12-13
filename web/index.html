@@ -8,13 +8,9 @@
 <script type="module" src="/app.mjs"></script>
 </head>
 <body>
-<header><strong>Software Factory</strong><nav><span id="health" aria-live="polite">连接中</span><button id="settings">模型连接</button></nav></header>
+<header><div class="brand"><i class="brandmark" aria-hidden="true"></i><strong>Software Factory</strong><span id="health" aria-live="polite">连接中</span></div><div class="header-actions"><button id="usage">用量统计</button><button id="settings">模型与调度</button></div></header>
 <main>
-  <section class="rail">
-    <h2>运行记录</h2>
-    <button class="primary" id="create">提交设计</button>
-    <div id="runs"></div>
-  </section>
+  <nav class="rail" aria-label="工作台导航"><button id="home">Feature 工作台</button><span id="crumb"></span><button class="primary" id="create">＋ 新建 Feature</button></nav>
   <section id="workspace">
     <div id="error" role="alert" hidden></div>
     <div id="content"></div>
@@ -23,27 +19,32 @@
 <dialog id="submission">
   <form id="submitForm">
     <h2 id="submitTitle">提交设计</h2>
+    <label id="deliveryField" hidden>交付类型<select id="delivery"><option value="report">报告</option><option value="candidate">代码候选与复验证据</option></select></label>
     <label>Feature 名称<input id="featureTitle" required maxlength="180"></label>
     <label>导入 design.md<input id="designFile" type="file" accept=".md,.txt,text/markdown,text/plain"></label>
     <label>设计文档<textarea id="design" required maxlength="24000" rows="9"></textarea></label>
     <label>证据包<textarea id="evidence" maxlength="18000" rows="3" placeholder="可选。真实模型会收到此处文本。"></textarea></label>
-    <label>运行模式<select id="mode"><option value="fixed">固定响应 · 无模型费用</option><option value="live">真实模型 · 计入服务额度</option></select></label>
-    <fieldset id="liveOptions" hidden>
-      <legend>模型路由</legend>
-      <label>Planner<select id="planner"></select></label>
-      <label>Actor<select id="actor"></select></label>
-      <label>Critic<select id="critic"></select></label>
-      <label>调用总上限<input id="maxCalls" type="number" min="3" max="40" value="10" required></label>
-    </fieldset>
+    <p class="muted">提交时采用「模型与调度」的全局设置，调用计入相应服务额度。</p>
     <p class="message" id="submitError" role="alert"></p>
     <div class="actions"><button type="button" data-close="submission">取消</button><button class="primary" type="submit">提交并开始规划</button></div>
   </form>
 </dialog>
 <dialog id="connections">
-  <h2>模型连接</h2>
-  <p>固定响应无需配置。HTTP key 仅保留在当前服务进程，服务重启后需重新输入。这里显示配置状态，调用结果记录在运行页。</p>
-  <div id="providers"></div>
+  <h2>模型与调度</h2>
+  <div class="switcher" id="settingsTabs"><button type="button" aria-pressed="true" data-pane="routing">全局调度</button><button type="button" aria-pressed="false" data-pane="services">模型梯度与连接</button></div>
+  <form id="dispatchForm"><h3>全局路由与调用上限</h3><div id="dispatchFields"></div><p id="dispatchMessage" class="message" role="status"></p><button class="primary">保存调度设置</button></form>
+  <section id="servicesPane" hidden>
+    <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。拖动手柄调整角色可用档位的顺序。</p></div><button type="button" id="probeAll">检查连接</button></div>
+    <div id="ladder" aria-label="模型梯度"></div>
+    <p id="ladderStatus" class="message" role="status"></p>
+    <h3>连接配置</h3><div id="providers"></div>
+  </section>
   <div class="actions"><button data-close="connections">关闭</button></div>
+</dialog>
+<dialog id="usageDialog" aria-labelledby="usageTitle">
+  <h2 id="usageTitle">用量统计</h2>
+  <div id="usageContent"></div>
+  <div class="actions"><button data-close="usageDialog">关闭</button></div>
 </dialog>
 <dialog id="detail"><div id="taskDetail"></div><div class="actions"><button data-close="detail">关闭</button></div></dialog>
 </body>

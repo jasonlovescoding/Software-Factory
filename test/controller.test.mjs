@@ -39,6 +39,9 @@ test('rejects, recovers an interrupted attempt, runs dependencies and waits for 
     assert.throws(() => ctl.audit(run.id, 1, false, ''), /验收意见/);
     ctl.audit(run.id, 1, true, 'Reports checked');
     assert.equal(ctl.get(run.id).state, 'done');
+    assert.ok(ctl.archive(run.id, true).archivedAt);
+    assert.throws(() => ctl.submit({ title: 'Archived', design, previousId: run.id }), /最新/);
+    assert.equal(ctl.archive(run.id, false).archivedAt, undefined);
   } finally {
     ctl.close();
     rmSync(dir, { recursive: true, force: true });
@@ -79,5 +82,28 @@ test('a slow Planner does not block the next run from using an available slot', 
     release();
     await active;
     assert.equal(ctl.get(slow.id).state, 'executing');
+  } finally { ctl.close(); }
+});
+
+test('snapshots global model profiles and enforces role and task caps before dispatch', async () => {
+  const seen = [];
+  const runner = Object.assign(async (phase, context) => {
+    seen.push([phase, context.modelProfile]);
+    return fixedRunner(phase, context);
+  }, {available: () => true});
+  const ctl = openController(':memory:', runner);
+  try {
+    ctl.configureDispatch({taskCalls:1, roles:{planner:{provider:'codex',model:'gpt-6.2-sol',effort:'medium'}}});
+    const run = ctl.submit({title:'Caps',design,mode:'live'});
+    ctl.configureDispatch({taskCalls:4, roles:{planner:{provider:'codex',model:'gpt-6.2-astra'}}});
+    await ctl.drain();
+    assert.equal(seen[0][1].model,'gpt-6.2-sol');
+    assert.equal(seen[0][1].effort,'medium');
+    assert.equal(ctl.get(run.id).state,'needs_design');
+    assert.match(ctl.get(run.id).notice,/任务.*调用上限/);
+    ctl.configureDispatch({roles:{actor:{maxCalls:1}}});
+    const role = ctl.submit({title:'Role cap',design,mode:'live'});
+    await ctl.drain();
+    assert.match(ctl.get(role.id).notice,/actor.*调用上限/);
   } finally { ctl.close(); }
 });

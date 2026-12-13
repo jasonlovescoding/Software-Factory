@@ -1,5 +1,9 @@
+import startupDefaults from '../config/dispatch-defaults.json' with { type: 'json' };
+import { planLimits, plannerStructure } from './plan-contract.mjs';
+import { captureCandidateBase, verifyCandidate, candidateHandoffReceipt } from './candidate.mjs';
+import catalog from '../config/models.json' with { type: 'json' };
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const ACTIVE = new Set(['planning', 'executing']);
 const ROUTES = ['codex', 'deepseek', 'siliconflow', 'local'];
@@ -18,21 +22,77 @@ function bounded(value, fallback, max, min = 0) {
   return value;
 }
 
+const phases = ['planner', 'actor', 'critic'];
+
+export const modelTickets = catalog.models.flatMap(model => {
+  const efforts = catalog.providers[model.provider].efforts;
+  return efforts.length ? [...efforts].reverse().map(effort => ({
+    ...model, id: model.id + '-' + effort, effort, label: model.label + ' · ' + effort,
+  })) : [{...model, effort: null}];
+});
+const defaultTicket = {planner:'sol-medium', actor:'deepseek', critic:'sol-low'};
+
+function configureRoleTickets(role, phase, order, connections = []) {
+  const configuredModel = role.model || connections.find(item=>item.id===role.provider)?.model;
+  const direct = modelTickets.find(ticket=>ticket.provider===role.provider && ticket.model===configuredModel && ticket.effort===role.effort);
+  const fallbackModel = role.provider==='codex' ? catalog.models.find(model=>model.id==='sol') : catalog.models.find(model=>model.provider===role.provider);
+  const fallback = modelTickets.find(ticket=>ticket.model===fallbackModel?.model && ticket.provider===role.provider && ticket.effort===role.effort);
+  const ticket = role.ticket ?? direct?.id ?? fallback?.id ?? defaultTicket[phase];
+  const ceiling = role.ceiling ?? ticket;
+  if (!order.includes(ticket) || !order.includes(ceiling) || order.indexOf(ticket)<order.indexOf(ceiling)) {
+    throw new Error('默认模型必须位于角色最高档位或以下');
+  }
+  return {...role,ticket,ceiling};
+}
+
+function dispatchPolicy(input = {}) {
+  const roles = Object.fromEntries(phases.map(phase => {
+    const role = input.roles?.[phase] ?? {};
+    const provider = role.provider ?? (phase === 'actor' ? 'deepseek' : 'codex');
+    if (!ROUTES.includes(provider)) throw new Error('未知模型路由');
+    const model = role.model?.trim() || '';
+    if (model && !/^[a-zA-Z0-9./:_-]{1,120}$/.test(model)) throw new Error('模型 ID 格式错误');
+    const levels = catalog.providers[provider].efforts;
+    const defaultEffort = phase === 'planner' ? 'medium' : 'low';
+    const effort = levels.length ? role.effort || (levels.includes(defaultEffort) ? defaultEffort : levels[0]) : null;
+    if (effort && !levels.includes(effort)) throw new Error('未知推理强度');
+    return [phase, { provider, model, effort, ticket:role.ticket, ceiling:role.ceiling, maxCalls: bounded(role.maxCalls, phase === 'planner' ? 2 : 8, 40, 1) }];
+  }));
+  return {
+    roles,
+    maxCalls: bounded(input.maxCalls, 10, 40, 1),
+    taskCalls: bounded(input.taskCalls, 4, 40, 1),
+    maxRedoes: bounded(input.maxRedoes, 1, 3),
+  };
+}
+
 function parsePlan(result, rev) {
-  const markdown = required(result.plan, 'plan.md');
-  if (!Array.isArray(result.tasks) || !result.tasks.length || result.tasks.length > 8) throw new Error('任务必须为 1 至 8 个');
+  if (!result || !Object.hasOwn(result,'tasks')) throw new Error('缺少顶层 tasks');
+  if (!Array.isArray(result.tasks)) throw new Error('顶层 tasks 必须是数组');
+  if (!result.tasks.length) throw new Error('顶层 tasks 是空数组');
+  if (result.tasks.length>planLimits.tasks) throw new Error('顶层 tasks 有 '+result.tasks.length+' 项，上限 '+planLimits.tasks+' 项');
+  const markdown = required(result.plan, 'plan.md',planLimits.plan);
   const tasks = new Map();
-  for (const item of result.tasks) {
-    const id = required(item.id, '任务 ID', 50);
-    if (!/^[a-z0-9-]+$/.test(id) || tasks.has(id) || id === 'audit') throw new Error('任务 ID 不合法或重复');
-    const deps = item.deps ?? [];
+  for (const [index,item] of result.tasks.entries()) {
+    const label='任务 '+(index+1)+' ';
+    if (!item || typeof item!=='object' || Array.isArray(item)) throw new Error(label+'必须是对象');
+    const id = required(item.id, label+'ID', planLimits.id);
+    if (!/^[a-z0-9-]+$/.test(id) || tasks.has(id) || id === 'audit') throw new Error(label+'ID 非法、重复或保留给 Audit');
+    const deps = item.deps === undefined ? [] : item.deps;
     if (!Array.isArray(deps) || deps.some(dep => typeof dep !== 'string') || new Set(deps).size !== deps.length) {
       throw new Error('任务依赖格式错误');
     }
-    const title = required(item.title, '任务名称', 180);
-    const instruction = required(item.instruction, '任务工单', 4000);
-    const criteria = required(item.criteria, '任务验收标准', 2000);
-    tasks.set(id, { id, title, instruction, criteria, deps, state: 'ready', redoes: 0, attempts: [] });
+    const title = required(item.title, label+'名称', planLimits.title);
+    const instruction = required(item.instruction, label+'工单', planLimits.instruction);
+    const criteria = required(item.criteria, label+'验收标准', planLimits.criteria);
+    const routing = {};
+    for (const phase of ['actor','critic']) {
+      const choice = item.routing?.[phase];
+      if (typeof choice?.ticket !== 'string' || !choice.ticket.trim() || choice.ticket.length>80 ||
+          typeof choice.reason !== 'string' || !choice.reason.trim() || choice.reason.length>500) continue;
+      routing[phase] = {ticket:choice.ticket.trim(),reason:choice.reason.trim()};
+    }
+    tasks.set(id, { id, title, instruction, criteria, deps, routing:Object.keys(routing).length ? routing : undefined, state: 'ready', redoes: 0, attempts: [] });
   }
   const path = new Set(), visited = new Set();
   function visit(id) {
@@ -48,7 +108,7 @@ function parsePlan(result, rev) {
   const graph = [...tasks.values()];
   const consumed = new Set(graph.flatMap(task => task.deps));
   const auditDeps = graph.filter(task => !consumed.has(task.id)).map(task => task.id);
-  const spec = graph.map(({id, title, instruction, criteria, deps}) => ({id, title, instruction, criteria, deps, output: 'report'}));
+  const spec = graph.map(({id, title, instruction, criteria, deps, routing}) => ({id, title, instruction, criteria, deps, routing, output: 'report'}));
   spec.push({ id: 'audit', title: '人工终验', deps: auditDeps, output: 'audit' });
   const orchestration = '# Orchestration\n\n' + spec.map(item =>
     '- ' + item.id + ' · ' + item.title + ' · 依赖 ' + (item.deps.join(', ') || '无')
@@ -60,10 +120,60 @@ function event(run, message) {
   run.events.push({ at: new Date().toISOString(), message });
 }
 
-export function openController(filename, runner, { concurrency = 2 } = {}) {
+export function openController(filename, runner, { concurrency = 2, candidateWorkspace, applyStartupDefaults = false } = {}) {
   // One Controller process owns the database. All in-flight operations are report-only.
   const db = new DatabaseSync(filename);
   db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
+  db.exec('CREATE TABLE IF NOT EXISTS dispatch_settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
+  const settings = () => dispatchPolicy(JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=1').get()?.body ?? '{}'));
+  const defaultOrder = modelTickets.map(ticket => ticket.id);
+  const ladder = () => {
+    const saved = JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=2').get()?.body ?? '[]');
+    return [...new Set([...saved.flatMap(id=>defaultOrder.includes(id)?[id]:defaultOrder.filter(ticket=>ticket.startsWith(id+'-'))),...defaultOrder])].filter(id => defaultOrder.includes(id));
+  };
+  if (applyStartupDefaults && db.prepare('SELECT body FROM dispatch_settings WHERE id=3').get()?.body!==startupDefaults.id) {
+    const policy=settings();
+    for (const [phase,role] of Object.entries(startupDefaults.roles)) {
+      const ticket=modelTickets.find(item=>item.id===role.ticket);
+      policy.roles[phase]={...role,provider:ticket.provider,model:ticket.model,effort:ticket.effort};
+    }
+    const saveSetting=db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (?, ?)');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const order=ladder();
+      if (Object.values(startupDefaults.roles).some(role=>order.indexOf(role.ticket)<order.indexOf(role.ceiling))) {
+        saveSetting.run(2,JSON.stringify(defaultOrder));
+      }
+      saveSetting.run(1,JSON.stringify(dispatchPolicy(policy)));
+      saveSetting.run(3,startupDefaults.id);
+      db.exec('COMMIT');
+    } catch(error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  function dispatchSnapshot(providers) {
+    const policy=settings();
+    const order=ladder();
+    for (const phase of phases) {
+      const role=policy.roles[phase];
+      role.model ||= providers.find(item=>item.id===role.provider)?.model ?? '';
+      if (!providers.length) continue;
+      const effective=configureRoleTickets(role,phase,order,providers);
+      const ticket=modelTickets.find(item=>item.id===effective.ticket);
+      policy.roles[phase]={...effective,provider:ticket.provider,model:ticket.model,effort:ticket.effort};
+    }
+    return {
+      policy,
+      routes:Object.fromEntries(phases.map(phase=>[phase,policy.roles[phase].provider])),
+      ticketOrder:providers.length ? order.map(id=>modelTickets.find(ticket=>ticket.id===id)) : undefined,
+      maxCalls:policy.maxCalls,
+      maxRedoes:policy.maxRedoes,
+    };
+  }
+  const dispatchHash=snapshot=>createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+  const activeDispatch=({policy,routes,ticketOrder,maxCalls,maxRedoes})=>({policy,routes,ticketOrder,maxCalls,maxRedoes});
+
   const select = db.prepare('SELECT body FROM runs WHERE id = ?');
   const all = db.prepare('SELECT body FROM runs ORDER BY rowid DESC');
   const upsert = db.prepare('INSERT INTO runs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body');
@@ -89,12 +199,41 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
     save(run);
   }
 
-  function route(run, phase) {
-    return run.mode === 'fixed' ? 'fixed' : run.routes[phase];
+  function roleChoices(run, phase) {
+    if (!run.ticketOrder) return [];
+    const role = run.policy.roles[phase];
+    return run.ticketOrder.slice(run.ticketOrder.findIndex(ticket=>ticket.id===role.ceiling));
+  }
+
+  function nextEscalation(run, phase, task, attempt, failure) {
+    if (task.escalations?.[phase] || !attempt?.ticket || limitScope(run,phase,task)) return null;
+    const allowed=roleChoices(run,phase);
+    const index=allowed.findIndex(ticket=>ticket.id===attempt.ticket);
+    const next=index>0 ? allowed.slice(0,index).reverse().find(ticket=>runner.available(ticket.provider)) : undefined;
+    if (!next) return null;
+    const escalation={from:attempt.ticket,to:next.id,kind:failure.kind,criterion:failure.criterion,
+      reason:failure.reason,dispatchRev:run.dispatchRev ?? 1};
+    (task.escalations ??= {})[phase]=escalation;
+    event(run,task.id+' · '+phase+' 提档 '+escalation.from+' → '+escalation.to+' · '+escalation.criterion);
+    return escalation;
+  }
+
+  function reviewFailure(value, reason) {
+    if (!['actor_capability','review_capability','evidence_missing','instruction_unclear','other'].includes(value?.kind)) return undefined;
+    const criterion=typeof value.criterion==='string'?value.criterion.trim():'';
+    return criterion && criterion.length<=250 ? {kind:value.kind,criterion,reason} : undefined;
   }
 
   function claim(run, phase, task) {
-    const provider = route(run, phase);
+    const role=run.policy?.roles[phase];
+    const allowed=roleChoices(run,phase);
+    const override=task?.routing?.[phase];
+    const candidate=typeof override?.reason==='string' && override.reason.trim() && allowed.find(ticket=>ticket.id===override.ticket && ticket.id!==role.ticket && runner.available(ticket.provider));
+    const escalation=task?.escalations?.[phase];
+    const raised=allowed.find(ticket=>ticket.id===escalation?.to && runner.available(ticket.provider));
+    const profile=raised || candidate || allowed.find(ticket=>ticket.id===role.ticket) || role;
+    const routingReason=raised ? '失败后提档 · '+escalation.reason : candidate ? '工单覆盖 · ' + override.reason.trim().slice(0,500) : override && override.ticket!==role?.ticket ? '工单覆盖未采用（超出角色上限或连接未配置），使用本 Feature 默认' : run.dispatchRev>1 ? '本 Feature 调度默认' : '全局默认';
+    const provider=run.mode==='fixed' ? 'fixed' : profile?.provider ?? run.routes[phase];
     if (!runner.available(provider)) {
       run.resumeState = run.state;
       run.state = 'waiting';
@@ -103,14 +242,16 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
       save(run);
       return null;
     }
-    if (run.calls >= run.maxCalls) {
+    const scope = limitScope(run, phase, task);
+    if (scope) {
+      run.dispatchHold = run.state;
       run.state = 'needs_design';
-      run.notice = '已到本轮调用上限，保留产物以便修订设计';
+      run.notice = scope + ' 已到调用上限，可调整本 Feature 调度后继续';
       event(run, run.notice);
       save(run);
       return null;
     }
-    const attempt = { id: randomUUID(), phase, provider, status: 'running' };
+    const attempt = { id: randomUUID(), phase, provider, model:profile?.model, effort:profile?.effort, ticket:profile?.id, routingReason, dispatchRev:run.dispatchRev ?? 1, status: 'running' };
     run.calls++;
     if (phase === 'planner') {
       run.plannerInFlight = attempt.id;
@@ -120,15 +261,81 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
       task.state = phase === 'actor' ? 'acting' : 'reviewing';
     }
     save(run);
-    return { id: run.id, phase, provider, attempt: attempt.id, taskId: task?.id, planRev: run.plans.at(-1)?.rev ?? 0 };
+    return { id: run.id, phase, provider, profile, attempt: attempt.id, taskId: task?.id, planRev: run.plans.at(-1)?.rev ?? 0 };
+  }
+
+  function limitScope(run, phase, task, additional = 1, sharedAdditional = additional) {
+    const attempts = phase==='planner' ? run.plannerAttempts : run.plans.flatMap(plan=>plan.tasks.flatMap(item=>item.attempts)).filter(item=>item.phase===phase);
+    const count = items => items.reduce((sum,item)=>sum+1+(item.delegation?.calls ?? 0),0);
+    if (run.calls+sharedAdditional>run.maxCalls) return 'Feature';
+    if (count(attempts)+additional>(run.policy?.roles[phase].maxCalls ?? Infinity)) return phase;
+    if (task && count(task.attempts)+sharedAdditional>(run.policy?.taskCalls ?? Infinity)) return '任务 ' + task.id;
+    return '';
+  }
+
+  async function delegate(job, context, request, initialUsage, initialRequest) {
+    const run=get(job.id);
+    if (!ACTIVE.has(run.state)) throw new Error('当前版本已暂停，取消子任务');
+    const task=run.plans.at(-1)?.tasks.find(item=>item.id===job.taskId);
+    const attempt=(task?.attempts ?? run.plannerAttempts).at(-1);
+    if (attempt?.id!==job.attempt) throw new Error('当前会话已失效');
+    const profile=roleChoices(run,job.phase).find(ticket=>ticket.id===request.ticket && runner.available(ticket.provider));
+    const scope=limitScope(run,job.phase,task,2);
+    const instruction=typeof request.instruction==='string'?request.instruction.trim():'';
+    const reason=typeof request.reason==='string'?request.reason.trim():'';
+    const denied=!profile ? '模型超过上限或连接未配置' : scope ? scope+' 剩余调用不足' :
+      !instruction || instruction.length>1500 || !reason || reason.length>500 ? '子任务说明无效' : '';
+    const trace={ticket:typeof request.ticket==='string'?request.ticket.slice(0,80):'',reason:reason.slice(0,500),dispatchRev:run.dispatchRev ?? 1,calls:0,status:'denied',error:denied};
+    attempt.delegation=trace;
+    attempt.primaryOutcome='finished';
+    if (initialUsage) attempt.usage=initialUsage;
+    if (initialRequest) attempt.request=initialRequest;
+    if (denied) {
+      save(run);
+      if (limitScope(run,job.phase,task)) throw new Error(denied);
+      run.calls++; trace.calls++; trace.continuationStarted=true; save(run);
+      return runner(job.phase,{...context,choices:[],delegatedEvidence:{error:denied}},job.provider);
+    }
+    run.calls+=2; trace.calls=2; trace.status='running';
+    trace.model=profile.model; trace.effort=profile.effort; trace.provider=profile.provider; trace.helperStarted=true; trace.continuationStarted=false;
+    save(run);
+    let evidence;
+    try {
+      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],helperInstruction:instruction},profile.provider);
+      trace.usage=result.usage;
+      trace.request=result.request;
+      evidence={report:required(result.report,'子任务报告',5000)};
+      trace.status='finished';
+    } catch(error) {
+      evidence={error:error.message};
+      trace.usage ??= error.usage;
+      trace.request ??= error.request;
+      if (error.diagnostic) trace.diagnostic=error.diagnostic;
+      trace.error=error.message; trace.status='error';
+    }
+    const latest=get(job.id);
+    const latestTask=latest.plans.at(-1)?.tasks.find(item=>item.id===job.taskId);
+    const parent=(latestTask?.attempts ?? latest.plannerAttempts).at(-1);
+    if (parent?.id!==job.attempt) throw new Error('当前会话已失效');
+    if (!ACTIVE.has(latest.state)) {
+      latest.calls--; trace.calls--; parent.delegation=trace; save(latest);
+      throw new Error('当前版本已暂停，取消后续调用');
+    }
+    trace.continuationStarted=true;
+    parent.delegation=trace; save(latest);
+    return runner(job.phase,{...context,choices:[],delegatedEvidence:evidence},job.provider);
   }
 
   async function execute(job) {
     const start = get(job.id);
     const plan = start.plans.at(-1);
     const task = plan?.tasks.find(item => item.id === job.taskId);
+    const receipt=job.phase==='critic' ? candidateHandoffReceipt(start,plan,task) : undefined;
     const context = {
-      title: start.title, design: start.design, evidence: start.evidence, planRev: job.planRev,
+      candidate:receipt ? {revision:receipt.revision,handoffReceipt:receipt} : undefined,
+      modelProfile: job.profile, choices:roleChoices(start,job.phase).filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label})), title: start.title, design: start.design, evidence: start.evidence, planRev: job.planRev,
+      routingOptions:job.phase==='planner' ? Object.fromEntries(['actor','critic'].map(phase=>[phase,roleChoices(start,phase)
+        .filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label}))])) : undefined,
       task, upstream: task?.deps.map(id => {
         const upstream = plan.tasks.find(item => item.id === id);
         return { id, report: upstream.report };
@@ -136,25 +343,43 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
       failures: job.phase === 'planner' ? plan?.tasks.filter(item => item.postMortem)
         .map(({id, postMortem}) => ({id, postMortem})) : undefined,
     };
-    let output, error;
-    try { output = await runner(job.phase, context, job.provider); }
+    let output, error, delegated=false;
+    try {
+      output = await runner(job.phase, context, job.provider);
+      if (output.delegate && start.ticketOrder) {
+        delegated=true;
+        output = await delegate(job,context,output.delegate,output.usage,output.request);
+      }
+    }
     catch (failure) { error = failure; }
 
     const run = get(job.id);
-    if (['done', 'superseded'].includes(run.state)) return;
     const current = run.plans.at(-1);
     const currentTask = current?.tasks.find(item => item.id === job.taskId);
     const attempt = job.taskId ? currentTask?.attempts.at(-1) : run.plannerAttempts.at(-1);
     if (attempt?.id !== job.attempt || (current?.rev ?? 0) !== job.planRev) return;
-    const usage = output?.usage;
-    if (usage) attempt.usage = usage;
+    const usage = error ? error.usage : output?.usage;
+    const request=(error ?? output)?.request;
+    if (delegated && attempt.delegation?.continuationStarted) {
+      if (usage) attempt.delegation.continuationUsage=usage;
+      if (request) attempt.delegation.continuationRequest=request;
+    } else if (!delegated) {
+      if (usage) attempt.usage=usage;
+      if (request) attempt.request=request;
+    }
+    if (['done', 'superseded'].includes(run.state)) {
+      attempt.status = error ? 'error' : 'finished';
+      if (error) attempt.error = error.message;
+      save(run);
+      return;
+    }
     if (job.phase === 'planner') run.plannerInFlight = null;
     try {
       if (error) throw error;
       if (job.phase === 'planner') {
-        if (output.needsDesign) {
+        if (output && Object.hasOwn(output,'needsDesign')) {
           run.state = 'needs_design';
-          run.notice = required(output.needsDesign, '设计变更请求', 4000);
+          run.notice = required(output.needsDesign, '设计变更请求', planLimits.needsDesign);
         } else {
           run.plans.push(parsePlan(output, job.planRev + 1));
           run.state = 'executing';
@@ -166,27 +391,51 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
         attempt.report = currentTask.report;
         currentTask.state = 'submitted';
       } else {
-        const reason = required(output.reason, '审查意见', 4000);
-        attempt.reason = reason;
-        if (output.accepted === true) currentTask.state = 'accepted';
-        else if (output.accepted !== false) throw new Error('审查结果必须明确通过或退回');
-        else if (currentTask.redoes < run.maxRedoes) {
-          currentTask.redoes++;
-          currentTask.feedback = reason;
-          currentTask.state = 'ready';
-          event(run, currentTask.id + ' · 返工 ' + currentTask.redoes);
+        const reason=required(output.reason,'审查意见',4000);
+        const failure=reviewFailure(output.failure,reason);
+        if (typeof output.accepted!=='boolean' && !(output.accepted===null && failure?.kind==='review_capability')) {
+          throw new Error('独立评审必须给出明确结论，或按协议说明无法判断的能力缺口');
+        }
+        attempt.reason=reason;
+        attempt.accepted=output.accepted;
+        attempt.failure=failure;
+        currentTask.feedback=reason;
+        if (output.accepted===true) currentTask.state='accepted';
+        else if (output.accepted===null) {
+          if (nextEscalation(run,'critic',currentTask,attempt,failure)) currentTask.state='submitted';
+          else throw new Error('独立评审无法判断，当前没有可用的更高档位：'+reason);
         } else {
-          currentTask.state = 'failed';
-          currentTask.postMortem = '# 失败分析\n\n' + currentTask.title + '\n\n' +
-            currentTask.attempts.filter(item => item.reason).map(item => '- ' + item.reason).join('\n') +
-            '\n\n## 最后一次产物\n' + currentTask.report;
-          event(run, currentTask.id + ' · 已生成 post-mortem.md');
+          const previous=currentTask.attempts.slice(0,-1).findLast(item=>item.phase==='critic' && item.status==='finished' && item.accepted===false);
+          const actors=currentTask.attempts.filter(item=>item.phase==='actor' && item.status==='finished').slice(-2);
+          const repeated=failure?.kind==='actor_capability' && previous?.failure?.kind===failure.kind &&
+            previous.failure.criterion===failure.criterion && actors.length===2 && actors[0].ticket===actors[1].ticket &&
+            currentTask.attempts.indexOf(actors[0])<currentTask.attempts.indexOf(previous) &&
+            currentTask.attempts.indexOf(previous)<currentTask.attempts.indexOf(actors[1]);
+          const raised=repeated && !limitScope(run,'critic',currentTask) && !limitScope(run,'actor',currentTask,1,2) &&
+            nextEscalation(run,'actor',currentTask,actors[1],failure);
+          if (raised || (failure?.kind!=='instruction_unclear' && currentTask.redoes < run.maxRedoes)) {
+            currentTask.redoes++;
+            currentTask.state='ready';
+            event(run,currentTask.id+' · 返工 '+currentTask.redoes);
+          } else {
+            currentTask.state = 'failed';
+            const previousReviews = currentTask.attempts.filter(item => item !== attempt && item.phase === 'critic' && item.reason);
+            currentTask.postMortem = '# 失败分析\n\n' + currentTask.title +
+              '\n\n## 最新独立评审\n' + reason +
+              (previousReviews.length ? '\n\n## 历史评审\n' + previousReviews.map(item => '- ' + item.reason).join('\n') : '') +
+              '\n\n## 最后一次产物\n' + currentTask.report;
+            event(run, currentTask.id + ' · 已生成 post-mortem.md');
+          }
         }
       }
       attempt.status = 'finished';
     } catch (failure) {
       attempt.status = 'error';
       attempt.error = failure.message;
+      if (failure.diagnostic) attempt.diagnostic = failure.diagnostic;
+      if (job.phase==='planner' && output!==undefined && !error) {
+        attempt.validation={designRev:run.designRev,planRev:job.planRev+1,error:failure.message,structure:plannerStructure(output)};
+      }
       if (currentTask) currentTask.state = recoverState[currentTask.state] ?? currentTask.state;
       run.resumeState = job.phase === 'planner' ? 'planning' : 'executing';
       run.state = 'waiting';
@@ -206,8 +455,13 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
         const plan = run.plans.at(-1);
         if (run.state === 'executing') {
           if (plan.tasks.every(task => task.state === 'accepted')) {
-            run.state = 'audit';
-            event(run, '所有任务通过，等待人工 Audit');
+            if (run.delivery === 'candidate') {
+              run.state = 'awaiting_candidate';
+              event(run, '报告任务通过，等待登记实际候选提交');
+            } else {
+              run.state = 'audit';
+              event(run, '所有任务通过，等待人工 Audit');
+            }
             save(run);
             continue;
           }
@@ -241,26 +495,56 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
   }
 
   return {
-    get, list, tick, close: () => db.close(),
+    get, list, tick, settings, ladder,
+    reorder(order) {
+      if (!Array.isArray(order) || order.length !== defaultOrder.length || !defaultOrder.every(id => order.includes(id))) {
+        throw new Error('梯度顺序必须包含每张票卡一次');
+      }
+      for (const [phase,role] of Object.entries(settings().roles)) {
+        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,order);
+      }
+      db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (2, ?)').run(JSON.stringify(order));
+      return order;
+    },
+    configureDispatch(input) {
+      const policy = dispatchPolicy(input);
+      for (const role of Object.values(policy.roles)) {
+        if (role.model && !catalog.models.some(item => item.provider === role.provider && item.model === role.model)) {
+          throw new Error('请从该服务商的模型目录选择模型');
+        }
+      }
+      for (const phase of phases) {
+        const role=policy.roles[phase];
+        if (role.ticket || role.ceiling) configureRoleTickets(role,phase,ladder());
+      }
+      db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (1, ?)').run(JSON.stringify(policy));
+      return policy;
+    },
+    close: () => db.close(),
     async drain() {
       for (let i = 0; i < 128 && list().some(run => ACTIVE.has(run.state)); i++) await tick();
     },
-    submit(input) {
+    submit(input, providers = []) {
       const mode = input.mode ?? 'fixed';
       if (!['fixed', 'live'].includes(mode)) throw new Error('未知运行模式');
-      const routes = Object.fromEntries(['planner', 'actor', 'critic'].map(phase => {
-        const provider = input.routes?.[phase] ?? (phase === 'actor' ? 'deepseek' : 'codex');
-        if (!ROUTES.includes(provider)) throw new Error('未知模型路由');
-        return [phase, provider];
-      }));
       const prior = input.previousId ? get(input.previousId) : null;
-      if (prior?.state === 'superseded') throw new Error('请从最新设计修订');
+      const delivery=input.delivery ?? prior?.delivery ?? 'report';
+      if (!['report','candidate'].includes(delivery)) throw new Error('未知交付类型');
+      if (delivery==='candidate' && (!candidateWorkspace || mode!=='live')) throw new Error('候选交付需要已配置的工作区和真实运行模式');
+      if (prior && delivery!==(prior.delivery ?? 'report')) throw new Error('需要改变交付类型时请新建 Feature');
+      if (prior?.candidateBase && prior.candidateBase.path!==candidateWorkspace) throw new Error('候选工作区与原设计不一致');
+      const candidateBase=delivery==='candidate' ? (prior?.candidateBase ?? captureCandidateBase(candidateWorkspace)) : undefined;
+      const dispatch = mode === 'live' ? dispatchSnapshot(providers) : {
+        policy:null,routes:{planner:'codex',actor:'deepseek',critic:'codex'},
+        maxCalls:bounded(input.maxCalls,40,40,1),maxRedoes:bounded(input.maxRedoes,3,3),
+      };
+      if (prior && (prior.archivedAt || list().some(run => run.previousId === prior.id))) throw new Error('请从最新设计修订');
       const run = {
         id: randomUUID(), title: required(input.title, 'Feature 标题', 180), design: required(input.design, 'design.md'),
         evidence: typeof input.evidence === 'string' ? input.evidence.slice(0, 18000) : '',
-        state: 'planning', mode, routes, designRev: (prior?.designRev ?? 0) + 1, previousId: prior?.id,
-        maxRedoes: bounded(input.maxRedoes, mode === 'fixed' ? 3 : 1, 3),
-        maxCalls: bounded(input.maxCalls, mode === 'fixed' ? 40 : 10, 40, 1),
+        state: 'planning', mode, ...dispatch, delivery, candidateBase,
+        dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],
+        designRev: (prior?.designRev ?? 0) + 1, previousId: prior?.id,
         calls: 0, plans: [], events: [], plannerAttempts: [],
       };
       event(run, '提交设计 rev ' + run.designRev);
@@ -279,6 +563,30 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
       }
       return run;
     },
+    applyDispatch(id, request, providers=[]) {
+      const run=get(id);
+      if (run.mode!=='live' || !['planning','executing','waiting','needs_design'].includes(run.state)) {
+        throw new Error('当前 Feature 没有可调整的后续派工');
+      }
+      const rev=run.dispatchRev ?? 1;
+      const current=activeDispatch(run);
+      const next=dispatchSnapshot(providers);
+      const fingerprint=dispatchHash(next);
+      if (request.preview===true) return {rev,current,next,fingerprint};
+      if (request.expectedRev!==rev || request.fingerprint!==fingerprint) throw new Error('调度或全局默认已变化，请重新预检');
+      if (dispatchHash(current)===fingerprint) return run;
+      run.dispatchHistory ??= [{rev,at:null,...current}];
+      Object.assign(run,next,{dispatchRev:rev+1});
+      run.dispatchHistory.push({rev:run.dispatchRev,at:new Date().toISOString(),...next});
+      if (run.dispatchHold && run.state==='needs_design') {
+        run.state=run.dispatchHold;
+        delete run.dispatchHold;
+        run.notice='';
+      }
+      event(run,'应用全局调度到本 Feature · 调度 rev '+rev+' → '+run.dispatchRev);
+      save(run);
+      return run;
+    },
     resume(id) {
       const run = get(id);
       if ([...inFlight.values()].includes(id) || run.state !== 'waiting') throw new Error('当前不能恢复');
@@ -288,11 +596,41 @@ export function openController(filename, runner, { concurrency = 2 } = {}) {
       save(run);
       return run;
     },
-    audit(id, planRev, accepted, note) {
+    archive(id, archived) {
+      const run = get(id);
+      if (typeof archived !== 'boolean') throw new Error('请明确归档决定');
+      if (run.state !== 'done' || list().some(item => item.previousId === id)) throw new Error('只能归档已完成 Feature 的最新版本');
+      if (Boolean(run.archivedAt) === archived) return run;
+      if (archived) run.archivedAt = new Date().toISOString();
+      else delete run.archivedAt;
+      event(run, archived ? '归档 Feature' : '取消归档');
+      save(run);
+      return run;
+    },
+    registerCandidate(id, planRev, revision, evidence) {
+      const run=get(id);
+      if (run.delivery!=='candidate' || !['awaiting_candidate','audit'].includes(run.state) || run.plans.at(-1)?.rev!==planRev) {
+        throw new Error('候选登记状态或版本不匹配');
+      }
+      if (!candidateWorkspace) throw new Error('候选工作区未配置');
+      run.candidate={...verifyCandidate(candidateWorkspace,run.candidateBase,revision),
+        evidence:required(evidence,'候选复验证据',8000), planRev, at:new Date().toISOString()};
+      run.state='audit';
+      event(run,'登记候选 '+revision.slice(0,12)+'，等待人工验收');
+      save(run);
+      return run;
+    },
+    audit(id, planRev, accepted, note, revision) {
       const run = get(id);
       if (run.state !== 'audit' || run.plans.at(-1)?.rev !== planRev) throw new Error('验收状态或版本不匹配');
       if (typeof accepted !== 'boolean') throw new Error('请明确验收决定');
-      run.audit = { accepted, note: required(note, '验收意见', 4000), at: new Date().toISOString(), planRev };
+      if (accepted && run.delivery==='candidate') {
+        if (!candidateWorkspace || !run.candidate || run.candidate.planRev!==planRev || revision!==run.candidate.revision) {
+          throw new Error('终验必须明确确认已登记的同一候选提交');
+        }
+        verifyCandidate(candidateWorkspace,run.candidateBase,revision);
+      }
+      run.audit = { revision:accepted ? run.candidate?.revision : undefined, accepted, note: required(note, '验收意见', 4000), at: new Date().toISOString(), planRev };
       run.state = accepted ? 'done' : 'needs_design';
       event(run, accepted ? '人工验收通过' : '人工验收退回设计');
       save(run);

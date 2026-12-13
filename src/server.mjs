@@ -1,17 +1,18 @@
+import { candidateWorkspace } from './candidate.mjs';
+import catalog from '../config/models.json' with { type: 'json' };
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openController } from './controller.mjs';
+import { openController, modelTickets } from './controller.mjs';
 import { createRunners, codexLoginStatus } from './runners.mjs';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.mjs', ['app.mjs', 'text/javascript']],
+  ['/usage.mjs', ['usage.mjs', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
-].map(([url, [file, type]]) => [url, {
-  type, body: readFileSync(new URL('../web/' + file, import.meta.url)),
-}]));
+]);
 
 async function readJson(req) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Error('需要 JSON 请求');
@@ -25,7 +26,7 @@ async function readJson(req) {
   return data;
 }
 
-export function serveFactory(ctl, runners) {
+export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false }={}) {
   return createServer(async (req, res) => {
     const host = '127.0.0.1:' + req.socket.localPort;
     res.setHeader('Cache-Control', 'no-store');
@@ -39,8 +40,13 @@ export function serveFactory(ctl, runners) {
     }
     if (req.method === 'GET') {
       const asset = assets.get(req.url);
-      if (asset) return res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8' }).end(asset.body);
+      if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
+      if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,handoffEnabled:false});
       if (req.url === '/api/runs') return json(ctl.list());
+      if (req.url === '/api/catalog') return json({...catalog,tickets:modelTickets});
+      if (req.url === '/api/ladder') return json(ctl.ladder());
+      if (req.url === '/api/dispatch') return json(ctl.settings());
       if (req.url === '/api/connections') return json(runners.list());
       const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:plan|orchestration)\.md)$/.exec(req.url);
       if (artifact) {
@@ -58,9 +64,15 @@ export function serveFactory(ctl, runners) {
       }
     }
     const routes = new Map([
-      ['/api/submit', body => ctl.submit(body)],
-      ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note)],
+      ['/api/submit', body => ctl.submit(body, runners.list())],
+      ['/api/ladder', body => ctl.reorder(body.order)],
+      ['/api/probe', body => runners.probe(body.id, body.model)],
+      ['/api/archive', body => ctl.archive(body.id, body.archived)],
+      ['/api/candidate', body => ctl.registerCandidate(body.id, body.planRev, body.revision, body.evidence)],
+      ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note, body.revision)],
       ['/api/resume', body => ctl.resume(body.id)],
+      ['/api/run-dispatch', body => ctl.applyDispatch(body.id, body, runners.list())],
+      ['/api/dispatch', body => ctl.configureDispatch(body)],
       ['/api/connections', body => runners.configure(body.id, body)],
       ['/api/codex/status', () => codexLoginStatus()],
     ]);
@@ -76,8 +88,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const port = Number(process.env.FACTORY_PORT || 4191);
   mkdirSync(dirname(db), { recursive: true });
   const runners = createRunners();
-  const ctl = openController(db, runners.run);
-  const server = serveFactory(ctl, runners);
+  const workspace = candidateWorkspace(process.env.FACTORY_CANDIDATE_WORKSPACE);
+  const ctl = openController(db, runners.run, {candidateWorkspace: workspace,applyStartupDefaults:true});
+  const server = serveFactory(ctl, runners, {candidateEnabled: Boolean(workspace)});
   server.listen(port, '127.0.0.1', () => {
     console.log('Software Factory  http://127.0.0.1:' + server.address().port);
     setInterval(() => {

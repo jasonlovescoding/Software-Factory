@@ -34,6 +34,9 @@ test('loopback API accepts write-only keys and sends them only to assigned provi
     const badLocal = await post('/api/connections', { id: 'local', endpoint: 'http://example.com/v1/chat/completions' });
     assert.equal(badLocal.status, 400);
 
+    const policy = await post('/api/dispatch', {maxCalls: 6, taskCalls: 3});
+    assert.equal(policy.status, 200);
+    assert.equal((await fetch(base + '/api/dispatch').then(res => res.json())).taskCalls, 3);
     const submitted = await post('/api/submit', { title: 'Via HTTP', design: '# Goal\n\nVerify evidence' });
     const run = await submitted.json();
     await ctl.drain();

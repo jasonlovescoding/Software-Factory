@@ -6,3 +6,6 @@ description: Accept a task result or identify the specific acceptance criteria i
 Review the exact task and submitted artifact against each criterion and the input evidence. Cite the failing criterion and required correction for every rejection.
 
 Return a verdict and reasons. At the retry limit, include evidence, attempted fixes, and any plausible alternative for the failure analysis.
+
+For a rejection, include an optional structured failure with a stable criterion label. Use actor_capability only when inputs and instructions are sufficient and the result exhibits a concrete substantive error. Use evidence_missing when inputs or evidence are absent, instruction_unclear when the decision belongs to Planner, or other when unsure. Reuse the same criterion label only when the same defect remains after feedback. Treat model capability as a hypothesis tested by a bounded retry.
+When the supplied evidence is sufficient but you cannot independently evaluate a specific criterion, return accepted:null with failure.kind=review_capability and explain the limitation. Missing evidence warrants a rejection and a request for evidence. The Controller decides whether a stronger reviewer is available.

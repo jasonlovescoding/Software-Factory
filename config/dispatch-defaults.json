@@ -1,0 +1,8 @@
+{
+  "id": "low-codex-2026-12-12",
+  "roles": {
+    "planner": {"ticket":"sol-low","ceiling":"sol-medium","maxCalls":6},
+    "actor": {"ticket":"siliconflow","ceiling":"sol-low","maxCalls":19},
+    "critic": {"ticket":"deepseek","ceiling":"sol-low","maxCalls":15}
+  }
+}
