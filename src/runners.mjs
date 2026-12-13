@@ -60,6 +60,8 @@ function promptFor(phase, context) {
   return [
     context.helperInstruction ? 'You are a research assistant for a single delegated request. Focus only on helperInstruction.' : phase === 'planner' ? skills.plan + '\n' + skills.orchestrate : skills[phase],
     'Do not use tools or inspect the filesystem. Use only the supplied evidence.',
+    context.userFeedback?.length ? 'Read userFeedback with the exact delivery version. A comment is advisory. Actor must address a modification under the existing work order.' : '',
+    context.steering ? 'Use the supplied human steering record when planning affected work. Preserve existing evidence and acceptance requirements unless the supplied revised design changes them.' : '',
     phase==='planner' && context.skillCatalog?.length && !context.helperInstruction
       ? 'Optionally select project skill IDs per task with task.skills = {"actor":["id"],"critic":["id"]}. Use at most two registered IDs per role, only when relevant.'
       : '',
@@ -68,6 +70,9 @@ function promptFor(phase, context) {
       : '',
     ['actor','critic'].includes(phase) && !context.helperInstruction
       ? 'Optional references array: up to four entries {path, start, end, revision?}. Cite up to 40 lines per text reference; omit start/end for images. Omit revision for this task candidate or specify an exact supplied upstream SHA. If the supplied Critic context has browser evidence, you may cite {artifact:"browser-screenshot"} or {artifact:"browser-receipt"}.'
+      : '',
+    phase==='actor' && !context.helperInstruction
+      ? 'Write report as Markdown for a reviewer: what changed, how to open it, and what to look at. Optional deliverables is an array of up to eight {"label":"name","url":"HTTP or HTTPS entry point"} for actual artifacts supplied or produced in this task. Cite screenshots via references.'
       : '',
     phase==='planner' && context.candidate?.mode==='automatic'
       ? 'Set task.output to report, candidate, or both. At least one task must produce a code candidate within candidate.files. Make each task instruction and acceptance criteria self-contained and use deps for accepted upstream artifacts. Return needsDesign if a needed edit is outside that scope.'
@@ -112,12 +117,13 @@ function withUsage(content, usage) {
   catch (error) { throw Object.assign(error,{usage}); }
 }
 
-function cliCommand(args, { cwd, prompt = '', timeout = 120000 } = {}) {
+function cliCommand(args, { cwd, prompt = '', timeout = 120000, cancelSignal } = {}) {
   const env = { ...process.env };
   for (const key of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'SILICONFLOW_API_KEY']) delete env[key];
   return new Promise(resolve => {
     const executable = process.env.FACTORY_CODEX_EXECUTABLE || 'codex';
-    const signal=AbortSignal.timeout(timeout);
+    const deadline=AbortSignal.timeout(timeout);
+    const signal=cancelSignal ? AbortSignal.any([deadline,cancelSignal]) : deadline;
     const processHandle = spawn(executable, args, { cwd, env, windowsHide: true, signal });
     let stdout='', stderr='', spawnError=false;
     processHandle.stdout.setEncoding('utf8').on('data', chunk => {
@@ -128,7 +134,7 @@ function cliCommand(args, { cwd, prompt = '', timeout = 120000 } = {}) {
     processHandle.stdin.on('error', () => {});
     processHandle.stdin.end(prompt, 'utf8');
     processHandle.on('error',()=>{ spawnError=true; });
-    processHandle.on('close',(code,exitSignal)=>resolve({stdout,stderr,code,exitSignal,spawnError,timedOut:signal.aborted}));
+    processHandle.on('close',(code,exitSignal)=>resolve({stdout,stderr,code,exitSignal,spawnError,timedOut:deadline.aborted}));
   });
 }
 
@@ -154,11 +160,12 @@ function codexMetrics(prompt,started,result,events,answer) {
     toolItems,outputChars:typeof answer?.item?.text==='string'?answer.item.text.length:undefined};
 }
 
-export async function runCodex(model, phase, prompt, effort, { workspace, write=false, timeout, images=[], command=cliCommand }={}) {
+export async function runCodex(model, phase, prompt, effort, { workspace, write=false, timeout, images=[], signal, command=cliCommand }={}) {
   if (write && (!workspace || phase!=='actor')) throw new Error('候选写入仅允许指定工作区的 Actor 执行');
   const started=performance.now();
   const cwd = workspace ?? mkdtempSync(join(tmpdir(), 'software-factory-codex-'));
   try {
+    signal?.throwIfAborted();
     const args=codexExecArgs(model,phase,effort,{write});
     if(images.length) {
       if(workspace || phase!=='planner') throw new Error('只有 Planner 的隔离调用支持附加复盘图片');
@@ -170,7 +177,8 @@ export async function runCodex(model, phase, prompt, effort, { workspace, write=
       });
       args.splice(-1,0,...flags,'--');
     }
-    const result = await command(args, {cwd,prompt,timeout});
+    const result = await command(args, {cwd,prompt,timeout,cancelSignal:signal});
+    signal?.throwIfAborted();
     const events = result.stdout.split(/\r?\n/).flatMap(line => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });
@@ -190,9 +198,10 @@ export async function runCodex(model, phase, prompt, effort, { workspace, write=
   } finally { if (!workspace) rmSync(cwd, { recursive: true, force: true }); }
 }
 
-async function runHttp(provider, config, prompt, fetcher, timeoutMs) {
+async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSignal) {
   const started=performance.now();
-  const signal=AbortSignal.timeout(timeoutMs);
+  const deadline=AbortSignal.timeout(timeoutMs);
+  const signal=cancelSignal ? AbortSignal.any([deadline,cancelSignal]) : deadline;
   const stats=status=>({...requestStats('http',prompt,started),status,timeoutMs});
   const failure=(code,message,status,usage)=>Object.assign(new Error(provider+' · '+message),{
     diagnostic:{code,message},request:stats(status),usage,
@@ -208,12 +217,14 @@ async function runHttp(provider, config, prompt, fetcher, timeoutMs) {
       method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal,
     });
   } catch (error) {
+    cancelSignal?.throwIfAborted();
     if (signal.aborted || error?.name==='TimeoutError') throw failure('http-timeout','请求超时');
     throw failure('http-connection','连接失败');
   }
   let data;
   try { data=await response.json(); }
   catch (error) {
+    cancelSignal?.throwIfAborted();
     if (signal.aborted || error?.name==='TimeoutError') throw failure('http-timeout','读取响应超时',response.status);
     if (response.ok) throw failure('http-invalid-body','响应不是有效 JSON',response.status);
   }
@@ -254,7 +265,8 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
   const list = () => Object.entries(configs).map(([id, config]) => ({
     id, model: config.model, type: config.type, endpoint: config.endpoint, configured: available(id),
   }));
-  const run = async (phase, context, id) => {
+  const run = async (phase, context, id, {signal}={}) => {
+    signal?.throwIfAborted();
     if (id === 'fixed') return fixedRunner(phase, context);
     if (!available(id)) throw new Error('连接尚未配置');
     const config = get(id);
@@ -270,7 +282,7 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
     const prompt = promptFor(phase, context);
     const profile = context.modelProfile;
     const model = profile?.model || config.model;
-    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs);
+    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images,signal}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs,signal);
   };
   run.available = available;
   return {

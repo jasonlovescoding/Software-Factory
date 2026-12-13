@@ -1,5 +1,5 @@
 import startupDefaults from '../config/dispatch-defaults.json' with { type: 'json' };
-import { latestTaskReview, postMortemFilename, taskWorkOrder } from './task-artifacts.mjs';
+import { deliveryLinks, failureReport, latestTaskReview, postMortemFilename, taskFeedbackRecord, taskWorkOrder } from './task-artifacts.mjs';
 import { registerReferences, reviewReferences, readRegisteredImage } from './report-evidence.mjs';
 import { mountProjectSkills } from './project-skills.mjs';
 import { planLimits, plannerStructure } from './plan-contract.mjs';
@@ -196,7 +196,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     return JSON.parse(row.body);
   };
 
-  for (const run of list().filter(run => ACTIVE.has(run.state))) {
+  for (const run of list().filter(run => ACTIVE.has(run.state) || run.steering?.status==='pending')) {
     if (run.plannerInFlight) {
       run.plannerInFlight = null;
       event(run, '恢复：重新排队未完成的规划请求');
@@ -280,6 +280,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     } else {
       task.attempts.push(attempt);
       task.state = phase === 'actor' ? 'acting' : 'reviewing';
+      if(phase==='actor' && run.steering?.taskId===task.id && run.steering.status==='repair') run.steering.status='repairing';
     }
     save(run);
     return { id: run.id, phase, provider, profile, attempt: attempt.id, taskId: task?.id, planRev: run.plans.at(-1)?.rev ?? 0 };
@@ -297,7 +298,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
 
   async function delegate(job, context, request, initialUsage, initialRequest) {
     const run=get(job.id);
-    if (!ACTIVE.has(run.state)) throw new Error('当前版本已暂停，取消子任务');
+    job.signal?.throwIfAborted();
+    if (!ACTIVE.has(run.state) && run.state!=='steering_pending') throw new Error('当前版本已暂停，取消子任务');
     const task=run.plans.at(-1)?.tasks.find(item=>item.id===job.taskId);
     const attempt=(task?.attempts ?? run.plannerAttempts).at(-1);
     if (attempt?.id!==job.attempt) throw new Error('当前会话已失效');
@@ -316,36 +318,39 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       save(run);
       if (limitScope(run,job.phase,task)) throw new Error(denied);
       run.calls++; trace.calls++; trace.continuationStarted=true; save(run);
-      return runner(job.phase,{...context,choices:[],delegatedEvidence:{error:denied}},job.provider);
+      return runner(job.phase,{...context,choices:[],delegatedEvidence:{error:denied}},job.provider,{signal:job.signal});
     }
     run.calls+=2; trace.calls=2; trace.status='running';
     trace.model=profile.model; trace.effort=profile.effort; trace.provider=profile.provider; trace.helperStarted=true; trace.continuationStarted=false;
     save(run);
     let evidence;
     try {
-      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],mountedSkills:undefined,helperInstruction:instruction},profile.provider);
+      const result=await runner(job.phase,{...context,modelProfile:profile,choices:[],mountedSkills:undefined,helperInstruction:instruction},profile.provider,{signal:job.signal});
       trace.usage=result.usage;
       trace.request=result.request;
       evidence={report:required(result.report,'子任务报告',5000)};
       trace.status='finished';
     } catch(error) {
+      job.signal?.throwIfAborted();
       evidence={error:error.message};
       trace.usage ??= error.usage;
       trace.request ??= error.request;
       if (error.diagnostic) trace.diagnostic=error.diagnostic;
       trace.error=error.message; trace.status='error';
     }
+    job.signal?.throwIfAborted();
     const latest=get(job.id);
     const latestTask=latest.plans.at(-1)?.tasks.find(item=>item.id===job.taskId);
     const parent=(latestTask?.attempts ?? latest.plannerAttempts).at(-1);
     if (parent?.id!==job.attempt) throw new Error('当前会话已失效');
-    if (!ACTIVE.has(latest.state)) {
+    if (!ACTIVE.has(latest.state) && latest.state!=='steering_pending') {
       latest.calls--; trace.calls--; parent.delegation=trace; save(latest);
       throw new Error('当前版本已暂停，取消后续调用');
     }
     trace.continuationStarted=true;
     parent.delegation=trace; save(latest);
-    return runner(job.phase,{...context,choices:[],delegatedEvidence:evidence},job.provider);
+    job.signal?.throwIfAborted();
+    return runner(job.phase,{...context,choices:[],delegatedEvidence:evidence},job.provider,{signal:job.signal});
   }
 
   function reviewedCandidate(run,plan,task) {
@@ -370,6 +375,12 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       routingOptions:job.phase==='planner' ? Object.fromEntries(['actor','critic'].map(phase=>[phase,roleChoices(start,phase)
         .filter(ticket=>runner.available(ticket.provider)).map(({id,label})=>({id,label}))])) : undefined,
       task, workOrder:task?.workOrder, reviewArtifact:job.phase==='actor' && task ? latestTaskReview(task) : undefined,
+      userFeedback:task?.userFeedback?.filter(item=>(job.phase==='critic' && item.action==='comment' && !item.deliveredTo) ||
+        (job.phase==='actor' && item.action==='modification' && item.id===start.steering?.id)).slice(-8)
+        .map(({id,action,note,evidence,version,revision})=>({id,action,note,evidence,version,revision})),
+      modificationBase:job.phase==='actor' && start.steering?.taskId===task?.id && start.steering?.status==='repairing' ?
+        task.attempts.find(item=>item.id===start.steering.attemptId)?.report?.slice(0,4000) : undefined,
+      steering:job.phase==='planner' ? runSteering(start) : undefined,
       skillCatalog:job.phase==='planner' ? start.projectSkills?.map(({id,summary,byRole})=>({id,summary,roles:Object.keys(byRole)})) : undefined,
       mountedSkills:task?.mountedSkills?.[job.phase],
       evidenceRevision:task ? start.evidenceBase?.baseline : undefined,
@@ -377,9 +388,9 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         const upstream = plan.tasks.find(item => item.id === id);
         return { id, report: upstream.report, revision:upstream.candidateArtifact?.revision };
       }),
-      failures: job.phase === 'planner' ? plan?.tasks.filter(item => item.postMortem)
+      failures: job.phase === 'planner' ? plan?.tasks.filter(item => item.deliveryFailure || item.postMortem)
         .map(item => ({
-          id:item.id,artifact:postMortemFilename(item.id),planRev:plan.rev,designRev:start.designRev,postMortem:item.postMortem,
+          id:item.id,artifact:postMortemFilename(item.id),planRev:plan.rev,designRev:start.designRev,postMortem:failureReport(item,start.id,{compact:true}),
           references:reviewReferences(item).map(ref=>({...ref,...(ref.kind==='image' ? {
             url:'/api/evidence/'+start.id+'/'+ref.source+'/'+ref.sha256,
           } : {})})),
@@ -402,6 +413,14 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           context.candidate={mode:'automatic',files:candidateExecutor.files};
         } else if(task.output!=='report' && job.phase==='actor') {
           if (start.lifecycle) {
+            if(task.reopenCheckout && task.checkout &&
+                ![task.checkout.baseline,task.candidateArtifact?.revision].includes(start.candidateHead)) {
+              (task.previousCheckouts ??= []).push(task.checkout);
+              (task.previousCandidates ??= []).push(...(task.candidateArtifact ? [task.candidateArtifact] : []));
+              delete task.checkout;
+              delete task.candidateArtifact;
+            }
+            delete task.reopenCheckout;
             task.checkout=lifecycle.taskCheckout(start,plan,task);
             save(start);
             taskExecutor=candidateExecutor.inWorkspace(task.checkout.path);
@@ -412,11 +431,12 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         } else if(task.output!=='report') {
           const artifact=reviewedCandidate(start,plan,task);
           if(task.checkout) taskExecutor=candidateExecutor.inWorkspace(task.checkout.path);
-          const browser=await browserVerifier?.verify(artifact,job.attempt);
+          const browser=await browserVerifier?.verify(artifact,job.attempt,job.signal);
+          job.signal?.throwIfAborted();
           context.candidate={artifact:{...taskExecutor.evidence(task.checkout ?? start.candidateBase,artifact),browser}};
           if (browser) {
             const live=get(job.id);
-            if (live.state!=='executing' || live.plans.at(-1)?.rev!==job.planRev) throw new Error('浏览器取证后该派工已失效');
+            if (!['executing','steering_pending'].includes(live.state) || live.plans.at(-1)?.rev!==job.planRev) throw new Error('浏览器取证后该派工已失效');
             const current=live.plans.at(-1).tasks.find(item=>item.id===job.taskId)?.attempts.at(-1);
             if(current?.id!==job.attempt) throw new Error('浏览器证据对应的派工已变化');
             current.browser=browser;
@@ -424,7 +444,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           }
         }
       }
-      output = await runner(job.phase, context, job.provider);
+      output = await runner(job.phase, context, job.provider,{signal:job.signal});
+      job.signal?.throwIfAborted();
       if (task && start.lifecycle && output?.delegate) throw new Error('受控工单只允许提交本工单产物或独立评审');
       if (output.delegate && start.ticketOrder && !start.candidateExecution) {
         delegated=true;
@@ -433,6 +454,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     }
     catch (failure) { error = failure; }
 
+    if(job.signal?.aborted) return;
     const run = get(job.id);
     const current = run.plans.at(-1);
     const currentTask = current?.tasks.find(item => item.id === job.taskId);
@@ -461,14 +483,18 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         if (output && Object.hasOwn(output,'needsDesign')) {
           run.state = 'needs_design';
           run.notice = required(output.needsDesign, '设计变更请求', planLimits.needsDesign);
+          if(run.steering?.status==='planning') run.steering.status='design';
         } else {
           run.plans.push(parsePlan(output, job.planRev + 1,run));
           run.state = 'executing';
+          if(run.steering?.status==='planning') run.steering.status='replanned';
           run.notice = '';
           event(run, '激活计划 rev ' + (job.planRev + 1));
         }
       } else if (job.phase === 'actor') {
         const report=required(output.report,'任务报告');
+        attempt.report=report;
+        attempt.deliveryLinks=deliveryLinks(output.deliverables);
         if (checkout) {
           const result=taskExecutor.apply(checkout,output.edits,currentTask.id);
           const artifact={...result,runId:run.id,designRev:run.designRev,planRev:current.rev,taskId:currentTask.id,attemptId:attempt.id};
@@ -489,6 +515,9 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         if (typeof output.accepted!=='boolean' && !(output.accepted===null && failure?.kind==='review_capability')) {
           throw new Error('独立评审必须给出明确结论，或按协议说明无法判断的能力缺口');
         }
+        for(const note of currentTask.userFeedback ?? []) {
+          if(context.userFeedback?.some(item=>item.id===note.id)) note.deliveredTo=attempt.id;
+        }
         attempt.reason=reason;
         attempt.accepted=output.accepted;
         attempt.failure=failure;
@@ -499,13 +528,15 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           }
           if (context.candidate?.artifact) {
             attempt.reviewedRevision=context.candidate.artifact.revision;
-            if (run.lifecycle) {
+            const held=run.steering?.status==='pending' && run.steering.affected?.includes(currentTask.id);
+            if (run.lifecycle && !held) {
               if (lifecycle?.fingerprint!==run.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
               run.candidateHead=lifecycle.integrate({...run.candidateBase,baseline:run.candidateHead},attempt.reviewedRevision);
             }
-            run.acceptedCandidateHead=attempt.reviewedRevision;
+            if(!held) run.acceptedCandidateHead=attempt.reviewedRevision;
           }
           currentTask.state='accepted';
+          if(run.steering?.taskId===currentTask.id && run.steering.status==='repairing') run.steering.status='resolved';
         }
         else if (output.accepted===null) {
           if (nextEscalation(run,'critic',currentTask,attempt,failure)) currentTask.state='submitted';
@@ -525,15 +556,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
             event(run,currentTask.id+' · 返工 '+currentTask.redoes);
           } else {
             currentTask.state = 'failed';
-            const previousReviews = currentTask.attempts.filter(item => item !== attempt && item.phase === 'critic' && item.reason);
-            const refs=[...(attempt.references ?? []),...(currentTask.attempts.findLast(item=>item.phase==='actor' && item.status==='finished')?.references ?? [])];
-            currentTask.postMortem = '# 失败分析\n\n' + currentTask.title +
-              '\n\n## 最新独立评审\n' + reason +
-              (previousReviews.length ? '\n\n## 历史评审\n' + previousReviews.map(item => '- ' + item.reason).join('\n') : '') +
-              '\n\n## 最后一次产物\n' + currentTask.report +
-              (refs.length ? '\n\n## 已核对的引用\n'+refs.map(ref=>
-                '- '+ref.revision+' '+ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : '')+' · SHA-256 '+ref.sha256).join('\n') : '') +
-              (attempt.referenceError ? '\n\n## 未能登记的引用\n'+attempt.referenceError : '');
+            currentTask.deliveryFailure={stage:'Critic 评审',reason};
+            if(run.steering?.taskId===currentTask.id && run.steering.status==='repairing') run.steering.status='blocked';
             event(run, currentTask.id + ' · 已生成 '+postMortemFilename(currentTask.id));
           }
         }
@@ -554,7 +578,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           event(run,currentTask.id+' · 候选检查退回 Actor：'+failure.message);
         } else {
           currentTask.state='failed';
-          currentTask.postMortem='# 候选检查失败\n\n'+failure.message;
+          currentTask.deliveryFailure={stage:'候选检查',reason:failure.message};
+          if(run.steering?.taskId===currentTask.id && run.steering.status==='repairing') run.steering.status='blocked';
           event(run,currentTask.id+' · 候选检查返工额度已用完');
         }
         save(run);
@@ -570,12 +595,63 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   }
 
   const inFlight = new Map();
+  const activeJobs = new Map();
+  function runSteering(run) {
+    if(run.steering?.status==='planning') {
+      const plan=run.plans.at(-1);
+      const task=plan.tasks.find(item=>item.id===run.steering.taskId);
+      return {...run.steering,priorPlan:plan.tasks.map(({id,title,state,deps})=>({id,title,state,deps})),
+        workOrder:task?.workOrder?.markdown,latestReview:task ? latestTaskReview(task) : undefined};
+    }
+    return run.steeringInput;
+  }
+
+  function affectedTasks(plan,taskId) {
+    const affected=new Set([taskId]);
+    for(let changed=true;changed;) {
+      changed=false;
+      for(const item of plan.tasks) if(!affected.has(item.id) && item.deps.some(id=>affected.has(id))) {
+        affected.add(item.id);
+        changed=true;
+      }
+    }
+    return [...affected];
+  }
+
+  function settleSteering(run) {
+    const pending=run.steering;
+    delete run.candidate;
+    if(pending.action==='escalation') {
+      pending.status='planning';
+      run.state='planning';
+      run.notice='已打回 Planner 重排。原计划的交付和评审仍可查看。';
+    } else {
+      pending.status='repair';
+      for(const task of run.plans.at(-1).tasks.filter(item=>pending.affected.includes(item.id))) {
+        const actor=task.attempts.findLast(item=>item.phase==='actor');
+        if(actor && task.deliveryFailure) actor.deliveryFailure=task.deliveryFailure;
+        task.state='ready';
+        task.reopenCheckout=true;
+        delete task.deliveryFailure;
+        delete task.postMortem;
+      }
+      run.state='executing';
+      run.notice='已修正派工：Actor 按用户反馈重新执行，再按原标准评审。';
+    }
+    event(run,run.notice);
+    save(run);
+  }
+
   async function tick() {
     const capacity = concurrency - inFlight.size;
     if (capacity <= 0) return 0;
     const jobs = [];
     for (const run of list().reverse()) {
         if (jobs.length>=capacity) break;
+        if (run.steering?.status==='pending') {
+          if ([...activeJobs.values()].some(job=>job.id===run.id && run.steering.affected?.includes(job.taskId))) continue;
+          settleSteering(run);
+        }
         if (run.state==='merge_queued' && run.lifecycle===lifecycle?.fingerprint) prepareCloseout(run);
         if (run.state==='integration_conflict' && run.lifecycle===lifecycle?.fingerprint && ![...inFlight.values()].includes(run.id)) {
           const repair=run.closeout.repair;
@@ -645,10 +721,15 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           }
         }
     }
-    for (const job of jobs) inFlight.set(job.attempt, job.id);
+    for (const job of jobs) {
+      job.cancel=new AbortController();
+      job.signal=job.cancel.signal;
+      activeJobs.set(job.attempt,job);
+      inFlight.set(job.attempt, job.id);
+    }
     await Promise.all(jobs.map(async job => {
       try { await (job.integration ? executeIntegration(job) : execute(job)); }
-      finally { inFlight.delete(job.attempt); }
+      finally { inFlight.delete(job.attempt);activeJobs.delete(job.attempt); }
     }));
     return jobs.length;
   }
@@ -805,6 +886,39 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
 
   return {
     get, list, tick, settings, ladder,
+    submitTaskFeedback(input) {
+      const run=get(input.id);
+      const {task,record}=taskFeedbackRecord(run,input,{id:randomUUID(),at:new Date().toISOString()});
+      (task.userFeedback ??= []).push(record);
+      if(record.action!=='comment') {
+        const plan=run.plans.at(-1);
+        const affected=record.action==='escalation' ? plan.tasks.map(item=>item.id) : affectedTasks(plan,task.id);
+        run.steering={...record,affected,status:'pending'};
+        run.state='steering_pending';
+        run.notice=record.action==='escalation' ? '已中断在途执行与评审，准备交 Planner 重排。' : '已提交修正。正在运行的目标 Actor 将被中断，评审保持原流程。';
+        for(const job of activeJobs.values()) {
+          if(job.id!==run.id || !['actor','critic'].includes(job.phase) ||
+             (record.action==='modification' && (job.phase!=='actor' || job.taskId!==task.id))) continue;
+          const target=plan.tasks.find(item=>item.id===job.taskId);
+          const attempt=target?.attempts.find(item=>item.id===job.attempt);
+          if(!attempt || attempt.status!=='running') continue;
+          attempt.status='interrupted';
+          attempt.interruptedBy=record.id;
+          if(attempt.delegation?.status==='running') {
+            const trace=attempt.delegation;
+            if(!trace.continuationStarted) { run.calls--;trace.calls--; }
+            trace.status='interrupted';
+          }
+          target.state=recoverState[target.state] ?? target.state;
+          job.cancel.abort();
+          activeJobs.delete(job.attempt);
+          inFlight.delete(job.attempt);
+        }
+      }
+      event(run,task.id+' · 已登记用户反馈');
+      save(run);
+      return {record,state:run.state,notice:run.notice};
+    },
     readEvidence(id,source,hash) {
       const run=get(id);
       const attempt=run.plans.flatMap(plan=>plan.tasks.flatMap(task=>task.attempts)).find(item=>item.id===source);
@@ -838,7 +952,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
     },
     close: () => { lifecycle?.close(); db.close(); },
     async drain() {
-      for (let i = 0; i < 128 && list().some(run => ACTIVE.has(run.state) || ['merge_queued','integration_conflict'].includes(run.state)); i++) {
+      for (let i = 0; i < 128 && list().some(run => ACTIVE.has(run.state) || ['merge_queued','integration_conflict','steering_pending'].includes(run.state)); i++) {
         if(!await tick() && !list().some(run=>ACTIVE.has(run.state) || run.state==='integration_conflict')) break;
       }
     },
@@ -847,7 +961,8 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if (!['fixed', 'live'].includes(mode)) throw new Error('未知运行模式');
       const prior = input.previousId ? get(input.previousId) : null;
       if (prior?.lifecycle && lifecycle?.fingerprint!==prior.lifecycle) throw new Error('原 Feature 生命周期配置未启用');
-      if (prior?.state==='closing' || (prior && [...inFlight.values()].includes(prior.id))) throw new Error('先完成上一版在途工作');
+      if (prior?.state==='closing' || prior?.steering?.status==='pending' ||
+          (prior && [...inFlight.values()].includes(prior.id))) throw new Error('先完成上一版在途工作');
       const delivery=input.delivery ?? prior?.delivery ?? 'report';
       if (!['report','candidate'].includes(delivery)) throw new Error('未知交付类型');
       if (delivery==='candidate' && (!candidateWorkspace || mode!=='live')) throw new Error('候选交付需要已配置的工作区和真实运行模式');
@@ -875,6 +990,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         evidence: typeof input.evidence === 'string' ? input.evidence.slice(0, 18000) : '',
         state: 'planning', mode, ...dispatch, delivery, candidateBase, evidenceBase, candidateExecution, candidateHead, acceptedCandidateHead:candidateHead,
         projectSkills:loadSkills?.(),
+        steeringInput:prior?.steering?.status==='design' ? prior.steering : undefined,
         browserProfile:candidateExecution ? browserVerifier?.fingerprint : undefined,
         lifecycle:lifecycle?.fingerprint,
         dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],

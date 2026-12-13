@@ -16,7 +16,7 @@ test('last Critic rejection replaces stale feedback when redo is exhausted',asyn
     const task=ctl.get(run.id).plans[0].tasks[0];
     assert.equal(task.state,'failed');
     assert.equal(task.feedback,'Current issue after changes');
-    assert.match(task.postMortem,/最新独立评审\nCurrent issue after changes\n\n## 历史评审\n- Previous issue/);
+    assert.match(failureReport(task),/最新独立评审\nCurrent issue after changes\n\n## 历史评审\n- Previous issue/);
     const older={...task,feedback:'Previous issue'};
     assert.equal(latestCriticReview(older),'Current issue after changes');
     older.attempts.push({phase:'critic',status:'error',reason:'Malformed response'});
@@ -42,3 +42,4 @@ test('candidate handoff requires capable instance, matching plan and ready task'
   delete noProposal.plans[0].tasks[0].proposal;
   assert.equal(candidateHandoff(noProposal,{supervised:true}).canSubmit,false);
 });
+import { failureReport } from '../src/task-artifacts.mjs';

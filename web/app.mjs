@@ -1,7 +1,8 @@
 import { countRequests, modelRequests, summarizeUsage, observedColumns } from './usage.mjs';
+import { feedbackActions, taskDeliveries } from '../src/task-artifacts.mjs';
 const $ = id => document.getElementById(id);
 const states = {
-  planning:'规划中', executing:'执行中', waiting:'等待恢复', needs_design:'待重新设计', audit:'待人工验收',
+  planning:'规划中', executing:'执行中', waiting:'等待恢复', needs_design:'待重新设计', audit:'待人工验收', steering_pending:'反馈待交接',
   awaiting_candidate:'待登记候选', merge_queued:'合入排队', merge_deferred:'已退出合入队列', integration_conflict:'集成返工', merge_blocked:'合入受阻', awaiting_merge:'待确认合入', closing:'收尾待完成', done:'已完成', superseded:'已替换', ready:'就绪', blocked:'等待依赖', acting:'执行中',
   submitted:'待审查', reviewing:'审查中', accepted:'已通过', failed:'任务失败',
 };
@@ -28,6 +29,7 @@ let listIndex = 0, candidateEnabled = false;
 let runtime = {}, runtimeRequest;
 let runs = [], connections = [], selected, previousId, viewedRev, fingerprint = '', requestVersion = 0;
 const selectedRun = () => runs.find(item => item.id === selected);
+let initialTaskLink=new URLSearchParams(globalThis.location?.search);
 const roleLabels={planner:'Planner',actor:'Actor',critic:'Critic'};
 const dispatchRev=run=>run.dispatchRev ?? 1;
 function runState(run) {
@@ -87,13 +89,18 @@ async function refresh(force = false) {
   const [data,instance]=await Promise.all([api('runs'),runtimeRequest]);
   runtime=instance;
   if (request !== requestVersion) return;
-  $('health').textContent = 'Controller 在线';
+  $('health').textContent = runtime.feedbackDemo ? '洛阳案例 · 反馈演示' : runtime.readOnly ? '只读快照' : 'Controller 在线';
   const next = JSON.stringify([data,Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
   if (!force && next === fingerprint) return;
   fingerprint = next;
   runs = data;
+  const linkedRun=initialTaskLink && runs.find(run=>run.id===initialTaskLink.get('run'));
+  const linkedTask=linkedRun?.plans.at(-1)?.tasks.find(task=>task.id===initialTaskLink.get('task'));
+  if(linkedRun) selected=linkedRun.id;
+  initialTaskLink=null;
   if (!selectedRun()) selected = undefined;
   render();
+  if(linkedTask) showTask(linkedTask,linkedRun);
   if ($('usageDialog').open) renderUsageDialog();
 }
 
@@ -270,6 +277,149 @@ function requestLabel(request, label='请求') {
     Number.isInteger(request.outputChars)?'输出 '+tokenNumber(request.outputChars)+' 字符':''].filter(Boolean).join(' · ');
 }
 
+function openArtifact(parent,label,url) {
+  try {
+    const target=new URL(url,location.origin);
+    if(!['https:','http:'].includes(target.protocol) || target.username || target.password) return;
+    const link=add(parent,'a',label);
+    link.href=target.href;
+    link.target='_blank';
+    link.rel='noopener noreferrer';
+  } catch {}
+}
+
+function reportText(parent,markdown) {
+  for(const line of markdown.split(/\r?\n/)) {
+    if(!line.trim()) continue;
+    const heading=/^#{1,6}\s+(.+)$/.exec(line);
+    if(heading) add(parent,'h4',heading[1]);
+    else if(/^[-*] /.test(line)) add(parent,'p','• '+line.slice(2));
+    else add(parent,'p',line);
+  }
+}
+
+const feedbackDescriptions={
+  comment:'不打断当前工作。评语随下一份交付交给 Critic。',
+  modification:'中断正在运行的目标 Actor，重新派发同一工单。Critic 继续按原标准评审。',
+  escalation:'中断此 Feature 的 Actor 和 Critic，交 Planner 重排。需要改设计时再转 Designer。',
+};
+
+function showFeedback(parent,version,task,run,plan,versions) {
+  const card=add(parent,'section','','steering-card');
+  add(card,'h4','对这版产物反馈');
+  const list=add(card,'div','','steering-history');
+  function showRecord(record) {
+    const entry=add(list,'div','','steering-record');
+    add(entry,'strong',feedbackActions[record.action]);
+    add(entry,'p',record.note);
+    if(record.evidence) add(entry,'small',record.evidence);
+    if(record.action==='escalation' && run.steering?.id===record.id && run.steering.status==='design') {
+      detail(entry,'查看 Designer 交接',
+        [run.title,task.title+' · 交付 '+version.number,version.revision,record.note,record.evidence].filter(Boolean).join('\n'));
+    }
+  }
+  for(const record of version.feedback) showRecord(record);
+  if(!version.actorAttemptId || !plan || (runtime.readOnly && !runtime.feedbackDemo)) return;
+  const current=versions.findLast(item=>item.report || item.actorError || item.review);
+  const active=run.plans.at(-1)===plan && run.steering?.status!=='pending' &&
+    (version.actorAttemptId===current?.actorAttemptId || (versions.at(-1)===version && version.actorRunning));
+  const buttons=add(card,'div','','steering-actions');
+  const composer=add(card,'form','','steering-form');
+  composer.hidden=true;
+  for(const [kind,label] of Object.entries(feedbackActions)) {
+    const button=action(buttons,label,()=>open(kind),kind==='modification');
+    button.disabled=kind!=='comment' && (!active || (!runtime.feedbackDemo &&
+      !['executing','waiting','audit','awaiting_candidate',...(kind==='escalation'?['needs_design']:[])].includes(run.state)));
+  }
+  function open(kind) {
+    composer.replaceChildren();
+    composer.hidden=false;
+    add(composer,'p',kind==='comment' && !active ? '评语保留在所选历史交付。' : feedbackDescriptions[kind],'steering-hint');
+    const note=add(add(composer,'label','反馈说明'),'textarea','');
+    note.rows=3;
+    note.maxLength=2000;
+    note.required=true;
+    const evidence=add(add(composer,'label','证据位置（可选）'),'input','');
+    evidence.maxLength=400;
+    evidence.placeholder='例如：西门固定近景，截图左侧墙脚';
+    const message=add(composer,'p','','message');
+    const controls=add(composer,'div','','steering-actions');
+    const submit=add(controls,'button','提交'+feedbackActions[kind],kind==='modification'?'primary':'');
+    submit.type='submit';
+    action(controls,'取消',()=>{composer.hidden=true;});
+    composer.onsubmit=async event=>{
+      event.preventDefault();
+      submit.disabled=true;
+      try {
+        const result=await api('task-feedback',{id:run.id,planRev:plan.rev,taskId:task.id,attemptId:version.actorAttemptId,
+          action:kind,note:note.value,evidence:evidence.value});
+        version.feedback.push(result.record);
+        showRecord(result.record);
+        composer.hidden=true;
+        add(card,'p',result.notice || '已记录。','steering-hint');
+        if(kind!=='comment' && !runtime.feedbackDemo) {
+          for(const other of buttons.querySelectorAll('button')) if(other.textContent!==feedbackActions.comment) other.disabled=true;
+        }
+        await refresh(true);
+      } catch(error) { message.textContent=error.message; }
+      finally { submit.disabled=false; }
+    };
+    note.focus();
+  }
+}
+
+function showDelivery(panel,task,run,plan) {
+  const versions=taskDeliveries(task);
+  add(panel,'h3','效果与证据');
+  if(!versions.length) {
+    add(panel,'p','尚无交付记录。');
+    return;
+  }
+  const select=add(add(panel,'label','交付版本'),'select','');
+  for(const version of versions.toReversed()) {
+    add(select,'option','第 '+version.number+' 次 · '+version.status).value=version.number;
+  }
+  select.value=versions.findLast(version=>version.report || version.actorError || version.review)?.number ?? versions.at(-1).number;
+  const body=add(panel,'section','','delivery-evidence');
+  function renderVersion() {
+    const version=versions.find(item=>item.number===Number(select.value));
+    body.replaceChildren();
+    add(body,'p',version.revision ? '候选 '+version.revision : version.status);
+    if(plan) add(body,'a','下载 Markdown').href='/api/artifact/'+run.id+'/'+plan.rev+'/deliveries/'+version.name;
+    showFeedback(body,version,task,run,plan,versions);
+    for(const link of version.links) {
+      openArtifact(add(body,'p',''),link.label+' · 外部入口',link.url);
+    }
+    for(const ref of version.references) {
+      if(ref.kind==='image' && /^[a-f0-9-]{36}$/.test(ref.source) && /^[a-f0-9]{64}$/.test(ref.sha256)) {
+        const url='/api/evidence/'+run.id+'/'+ref.source+'/'+ref.sha256;
+        const image=add(body,'img','','delivery-image');
+        image.src=url;
+        image.alt=ref.path;
+        image.loading='lazy';
+        openArtifact(body,'打开原图 · '+ref.path,url);
+      } else if(ref.kind==='text') detail(body,ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : ''),ref.excerpt);
+    }
+    add(body,'h4',version.actorProvider==='operator' ? '交付报告 · 历史人工交接' : 'Actor 交付');
+    const report=version.report ?? '本轮尚无交付报告。';
+    if(report.length>1500) {
+      const reportGroup=add(body,'details','');
+      add(reportGroup,'summary','展开完整交付报告');
+      reportText(reportGroup,report);
+    } else reportText(body,report);
+    add(body,'h4','Critic 评审');
+    reportText(body,version.review?.reason ?? '本轮尚无 Critic 结论。');
+    for(const review of version.reviewHistory) detail(body,'本轮较早的 Critic 意见',review.reason);
+    if(version.actorError) detail(body,'执行失败',version.actorError).open=true;
+    if(version.failure) {
+      detail(body,'失败摘要',version.failure.stage+' · '+version.failure.reason).open=true;
+      if(plan) add(body,'a','下载 Planner 复盘视图').href='/api/artifact/'+run.id+'/'+plan.rev+'/post-mortem-task-'+task.id+'.md';
+    }
+  }
+  select.onchange=renderVersion;
+  renderVersion();
+}
+
 function showTask(task, run) {
   const panel = $('taskDetail');
   panel.replaceChildren();
@@ -279,9 +429,10 @@ function showTask(task, run) {
     add(panel,'p',run.delivery==='candidate' ? '核对登记的代码提交、复验证据和设计成功标准。' : '按原设计的成功标准核对报告及其证据。');
     if (run.audit) add(panel,'pre',run.audit.note);
   } else {
+    const plan=run.plans.find(item=>item.tasks.includes(task));
+    showDelivery(panel,task,run,plan);
     taskModels(panel,task,run);
     taskUsage(panel,task,run);
-    const plan=run.plans.find(item=>item.tasks.includes(task));
     if (task.workOrder && plan) {
       documentArtifact(panel,task.workOrder.name,task.workOrder.markdown,run.id+'/'+plan.rev+'/'+task.workOrder.name);
     } else {
@@ -293,13 +444,10 @@ function showTask(task, run) {
       detail(panel,'Actor Git 候选 · '+artifact.revision.slice(0,12),
         [artifact.revision, ...artifact.changedFiles, ...artifact.checks.map(check=>check.name+' · '+check.result)].join('\n'));
     }
-    const review=latestCriticReview(task);
-    if (review) detail(panel,'最新独立评审',review).open=true;
-    if (task.report) detail(panel,'结果报告',task.report).open = true;
-    if (task.postMortem && plan) {
+    if (task.postMortem && !task.deliveryFailure && plan) {
       const name='post-mortem-task-'+task.id+'.md';
       documentArtifact(panel,name,task.postMortem,run.id+'/'+plan.rev+'/'+name);
-    } else if (task.postMortem) detail(panel,'失败复盘与历史评审',task.postMortem);
+    } else if (task.postMortem && !task.deliveryFailure) detail(panel,'失败复盘与历史评审',task.postMortem);
     for (const attempt of task.attempts) {
       const log = [attempt.model && [attempt.model,attempt.effort].filter(Boolean).join(' · '),attempt.routingReason,attempt.delegation && ('子任务 '+attempt.delegation.ticket+' · '+attempt.delegation.status+' · '+attempt.delegation.reason+(attempt.delegation.error?' · '+attempt.delegation.error:'')),requestLabel(attempt.request),requestLabel(attempt.delegation?.request,'子任务'),
         requestLabel(attempt.delegation?.continuationRequest,'续答'),attempt.delegation?.diagnostic?.code,attempt.status, attempt.reason, attempt.diagnostic?.code, attempt.error,
@@ -445,7 +593,14 @@ function render() {
   const inbox=add(side,'section','','panel inbox');
   const handoff=candidateHandoff(run,runtime);
   add(inbox,'h2',handoff ? '候选交接' : '待你处理');
-  if (handoff) {
+  if (run.steering && ['pending','design','planning'].includes(run.steering.status)) {
+    const steer=run.steering;
+    add(inbox,'h3',steer.status==='design' ? '等待设计裁决' : steer.status==='pending' ? '反馈已登记' : 'Planner 正在确定返工范围');
+    detail(inbox,(feedbackActions[steer.action] ?? steer.action)+' · 交付 '+steer.version,
+      [steer.taskId,steer.revision,steer.note,steer.evidence].filter(Boolean).join('\n')).open=true;
+    const task=run.plans.at(-1)?.tasks.find(item=>item.id===steer.taskId);
+    if(task) action(inbox,'查看工单与证据',()=>showTask(task,run));
+  } else if (handoff) {
     add(inbox,'h3','负责人 · '+handoff.owner);
     add(inbox,'p',handoff.task.title+' · 计划 rev '+handoff.planRev);
     add(inbox,'p',handoff.expired ? '执行窗口已结束，暂停交接。' :

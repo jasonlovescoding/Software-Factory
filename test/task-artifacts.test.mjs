@@ -39,6 +39,10 @@ test('Actor and Critic share an immutable task brief; Planner receives terminal 
     const postMortem=await fetch(base+'post-mortem-task-baseline.md').then(response=>response.text());
     assert.equal(terminal.artifact,'post-mortem-task-baseline.md');
     assert.equal(terminal.postMortem,postMortem);
+    assert.equal(await fetch(base+'deliveries/task-baseline-attempt-3.md').then(response=>response.text()),postMortem);
+    const first=await fetch(base+'deliveries/task-baseline-attempt-1.md').then(response=>response.text());
+    assert.match(first,/Rejection 1/);
+    assert.doesNotMatch(first,/Rejection 3/);
     assert.match(postMortem,/最新独立评审\nRejection 3/);
     assert.equal((await fetch(base+'task-unknown.md')).status,404);
   } finally {

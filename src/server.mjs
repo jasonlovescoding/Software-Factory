@@ -12,6 +12,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openController, modelTickets } from './controller.mjs';
 import { createRunners, codexLoginStatus } from './runners.mjs';
+import { deliveryMarkdown, failureReport, taskDeliveries } from './task-artifacts.mjs';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
@@ -32,7 +33,7 @@ async function readJson(req) {
   return data;
 }
 
-export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false }={}) {
+export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false }={}) {
   return createServer(async (req, res) => {
     const host = '127.0.0.1:' + req.socket.localPort;
     res.setHeader('Cache-Control', 'no-store');
@@ -45,10 +46,11 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       return json({ error: '仅允许本机操作台访问' }, 403);
     }
     if (req.method === 'GET') {
-      const asset = assets.get(req.url);
+      const asset = assets.get(req.url.split('?')[0]);
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
+      if (req.url==='/src/task-artifacts.mjs') return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(readFileSync(new URL('./task-artifacts.mjs',import.meta.url)));
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo});
       if (req.url === '/api/runs') return json(ctl.list());
       if (req.url === '/api/catalog') return json({...catalog,tickets:modelTickets});
       if (req.url === '/api/ladder') return json(ctl.ladder());
@@ -62,14 +64,17 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
           return res.writeHead(200,{'Content-Type':type}).end(bytes);
         } catch { return json({error:'证据不存在'},404); }
       }
-      const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:plan|orchestration|task-[a-z0-9-]+|post-mortem-task-[a-z0-9-]+)\.md)$/.exec(req.url);
+      const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:(?:plan|orchestration|task-[a-z0-9-]+|post-mortem-task-[a-z0-9-]+)|deliveries\/task-[a-z0-9-]+-attempt-[1-9][0-9]*)\.md)$/.exec(req.url);
       if (artifact) {
         try {
           const run = ctl.get(artifact[1]);
-          const [revision, file] = artifact[2].split('/');
+          const [revision, ...parts] = artifact[2].split('/');
+          const file=parts.at(-1);
           const plan = run.plans.find(item => item.rev === Number(revision));
           const task=plan?.tasks.find(item=>file==='task-'+item.id+'.md' || file==='post-mortem-task-'+item.id+'.md');
-          const value = task ? (file.startsWith('post-mortem-') ? task.postMortem : task.workOrder?.markdown) :
+          const delivery=parts[0]==='deliveries' && plan?.tasks.flatMap(item=>taskDeliveries(item).map(entry=>({item,entry}))).find(({entry})=>entry.name===file);
+          const value = delivery ? deliveryMarkdown(delivery.item,delivery.entry,{runId:run.id,history:!!delivery.entry.failure}) :
+            task ? (file.startsWith('post-mortem-') ? failureReport(task,run.id) : task.workOrder?.markdown) :
             file === undefined ? run.design : file === 'plan.md' ? plan?.markdown : file==='orchestration.md' ? plan?.orchestration : undefined;
           if (!value) return json({ error: '产物不存在' }, 404);
           return res.writeHead(200, {
@@ -79,8 +84,12 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         } catch { return json({ error: '产物不存在' }, 404); }
       }
     }
+    if(readOnly && !(feedbackDemo && req.method==='POST' && req.url==='/api/task-feedback')) {
+      return json({error:'此工厂示例为只读快照'},req.method==='GET'?404:405);
+    }
     const routes = new Map([
       ['/api/submit', body => ctl.submit(body, runners.list())],
+      ['/api/task-feedback', body => ctl.submitTaskFeedback(body)],
       ['/api/ladder', body => ctl.reorder(body.order)],
       ['/api/probe', body => runners.probe(body.id, body.model)],
       ['/api/archive', body => ctl.archive(body.id, body.archived)],

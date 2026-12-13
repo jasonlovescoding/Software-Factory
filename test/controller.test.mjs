@@ -60,7 +60,7 @@ test('replans after failed task and preserves previous evidence', async () => {
     const result = ctl.get(run.id);
     assert.equal(result.state, 'audit');
     assert.equal(result.plans.length, 2);
-    assert.match(result.plans[0].tasks[0].postMortem, /Missing verified citation/);
+    assert.match(result.plans[0].tasks[0].deliveryFailure.reason, /Missing verified citation/);
     assert.throws(() => ctl.audit(run.id, 1, true, 'Stale'), /版本/);
   } finally { ctl.close(); }
 });

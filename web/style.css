@@ -154,3 +154,14 @@ legend{font:600 13px var(--mono);color:#235c45}
 .usage-role-total>th,.usage-role-total>td{background:#eef4f1;font-weight:650}
 .usage-role-total>th{color:var(--green)}
 .usage-role-model>td:nth-child(2){padding-left:18px}
+.delivery-evidence { display: flow-root; margin-block: 12px 20px; }
+.delivery-image { display: block; max-width: 100%; max-height: 365px; margin-block: 12px 4px; object-fit: contain; }
+.steering-card { margin: 14px 0; border: 1px solid #ccdcd8; background: #f5f9f8; border-radius: 9px; padding: 12px 14px; }
+.steering-card h4 { margin: 0 0 8px; }
+.steering-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.steering-form { display: grid; gap: 9px; padding-top: 10px; }
+.steering-form[hidden] { display: none; }
+.steering-form label { display: grid; gap: 4px; }
+.steering-hint { margin: 0; color: #375c55; }
+.steering-record { margin-bottom: 8px; padding: 7px 10px; background: white; border-left: 3px solid #438575; }
+.steering-record p { margin: 4px 0; white-space: pre-wrap; }

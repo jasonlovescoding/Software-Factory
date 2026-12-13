@@ -59,6 +59,14 @@ Controller 校验压缩归档后才回收安全的 task 和集成 worktree。纯
 
 ## 运行
 
+### 效果与证据
+
+任务详情按 Actor 尝试显示交付报告、对应的 Critic 意见和已登记证据。Actor 的 `report` 使用 Markdown，可随结果提交至多八个 `deliverables`，每项提供 `label` 和 HTTP(S) `url`。可交试玩、对照图册或其他项目产物，工厂只提供入口。图片用现有的 `references` 登记，工单内显示经校验的证据。可下载每次交付的 Markdown。
+
+任务终止失败时，Controller 在同一份记录上附失败阶段和原因。`post-mortem-task-*.md` 提供兼容入口，内容由交付与评审记录生成，供 Planner 改道使用。候选检查失败时会明确显示本轮尚无 Critic 结论。
+
+在「效果与证据」反馈。「评论」随下一次 Critic 评审提供，不打断在途工作。「修正」中断目标 Actor，带着反馈重派同一工单。Critic 按原标准评审，受影响的下游按原 DAG 重新执行。「打回」中断当前 Feature 在途的 Actor 和 Critic，交 Planner 重排。Planner 若返回 `needsDesign`，工作台展示设计交接，等待新版设计。被中断的尝试仍保留；晚到结果不会进入工单或推进 DAG。
+
 1. 在操作台选择「新建 Feature」，导入或粘贴设计文档，使用「模型与调度」的全局默认路由及调用上限。根目录 [design.md](design.md) 是工厂自身的架构文档。
 2. 查看由 Controller 启动的 Planner、生成的计划和任务图。打开工单看结果、验证记录和返工原因。可下载版本化 Markdown。
 3. 所有任务通过后进入待人工 Audit，可在「记录终验」记录验收。提交新版设计会停止旧版继续派工。恢复时会重新排队已中断的报告任务。

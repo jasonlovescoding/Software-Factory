@@ -38,7 +38,8 @@ export function readStaticCommit(repo,revision,paths) {
   return blobs;
 }
 
-export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser}) {
+export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser,signal}) {
+  signal?.throwIfAborted();
   const hasProvenance=receipt?.kind==='baseline-replay' ? Boolean(receipt.label) : Boolean(receipt?.attemptId && receipt.taskId);
   if(!validPath(entry) || !paths.includes(entry) || typeof selector!=='string' || selector.length>128 ||
      !hasProvenance || receipt.revision!==revision) throw Error('Require registered entry, selector and matching evidence provenance');
@@ -49,11 +50,15 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
     normalize(target).toLowerCase().startsWith(normalize(source+sep).toLowerCase())) throw Error('Evidence output must be outside checkout');
   const parent=await mkdtemp(join(tmpdir(),'factory-browser-'));
   let context;
+  const abort=()=>{void context?.close().catch(()=>{});};
+  signal?.addEventListener('abort',abort,{once:true});
   try {
+    signal?.throwIfAborted();
     context=await chromium.launchPersistentContext(join(parent,'profile'),{
       executablePath:chrome,chromiumSandbox:true,headless:true,offline:true,serviceWorkers:'block',acceptDownloads:false,
       viewport:{width:1280,height:800},timeout:15000,args:['--disable-background-networking','--no-first-run'],
     });
+    signal?.throwIfAborted();
     const browserVersion=await context.newCDPSession(context.pages()[0]).then(session=>session.send('Browser.getVersion'));
     if(expectedVersion && browserVersion.product!==expectedVersion) throw Error('Browser version differs from registered browser');
     // Fail if the installed browser cannot provide WebSocket interception.
@@ -90,6 +95,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
     await writeFile(join(target,'receipt.json'),JSON.stringify(result,null,2),{flag:'wx'});
     return result;
   } finally {
+    signal?.removeEventListener('abort',abort);
     await context?.close();
     await rm(parent,{recursive:true,force:true});
   }
@@ -125,12 +131,12 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
       }
       return {name,bytes,sha256};
     },
-    async verify(artifact,reviewAttempt) {
+    async verify(artifact,reviewAttempt,signal) {
       if (!Object.hasOwn(profile,artifact.taskId)) throw Error('Missing registered browser policy for '+artifact.taskId);
       if (!/^[a-f0-9-]{36}$/.test(artifact.runId) || !/^[a-f0-9-]{36}$/.test(reviewAttempt)) throw Error('Invalid browser evidence identifiers');
       const policy=profile[artifact.taskId];
       const destination=join(output,artifact.runId,reviewAttempt);
-      const record=await captureStaticCommit({chromium,chrome,repo,revision:artifact.revision,paths:policy.paths,
+      const record=await captureStaticCommit({chromium,chrome,repo,revision:artifact.revision,paths:policy.paths,signal,
         entry:policy.entry,query:policy.query,selector:policy.selector,expectedVersion:policy.expectedVersion,receipt:{
           runId:artifact.runId,designRev:artifact.designRev,planRev:artifact.planRev,taskId:artifact.taskId,attemptId:artifact.attemptId,
           revision:artifact.revision,
