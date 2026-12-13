@@ -57,7 +57,7 @@ test('authenticated catalog refresh filters chat models and lets users add a ded
       {id:'not-chat',output_modalities:['audio']}]});
   }});
   await assert.rejects(runners.discoverModels('siliconflow'),/API Key/);
-  await assert.rejects(runners.discoverModels('codex'),/不支持/);
+  await assert.rejects(runners.discoverModels('local'),/不支持/);
   runners.configure('siliconflow',{key:'fixture-key'});
   runners.configure('deepseek',{key:'fixture-key'});
   const ctl=openController(':memory:',runners.run);
@@ -140,5 +140,105 @@ test('denies a helper above the role ceiling and returns reason to the parent',a
     assert.equal(state.plannerAttempts[0].delegation.status,'denied');
     assert.equal(state.plannerAttempts[0].ticket,'sol-medium');
     assert.deepEqual(providers,['codex','codex']);
+  } finally {ctl.close();}
+});
+
+test('GLM low uses the shared ladder while the original ticket keeps provider defaults',async()=>{
+  const requests=[];
+  const runners=createRunners({glmFlash:{},fetcher:async(url,options)=>{
+    assert.equal(url,'https://api.siliconflow.cn/v1/chat/completions');
+    requests.push(JSON.parse(options.body));
+    return Response.json({choices:[{message:{content:JSON.stringify({report:'test'})}}]});
+  }});
+  const ctl=openController(':memory:',runners.run);
+  try {
+    runners.configure('siliconflow',{key:'test-key'});
+    assert.ok(ctl.ladder().includes('siliconflow'));
+    assert.ok(!ctl.ladder().includes('siliconflow-low'));
+    ctl.changeLadder({action:'add',id:'siliconflow-low'});
+    const low=modelTickets.find(ticket=>ticket.id==='siliconflow-low');
+    const actor={ticket:low.id,provider:low.provider,model:low.model,effort:low.effort,ceiling:'sol-low'};
+    assert.equal(ctl.configureDispatch({roles:{actor}}).roles.actor.effort,'low');
+    assert.throws(()=>ctl.configureDispatch({roles:{actor:{...actor,effort:'medium'}}}),/未知推理强度/);
+    await runners.run('actor',{helperInstruction:'Fixture',modelProfile:low},'siliconflow');
+    await runners.run('actor',{helperInstruction:'Fixture',modelProfile:modelTickets.find(ticket=>ticket.id==='siliconflow')},'siliconflow');
+    assert.equal(requests[0].reasoning_effort,'low');
+    assert.equal(requests[0].enable_thinking,true);
+    assert.equal(requests[1].reasoning_effort,undefined);
+  } finally {ctl.close();}
+});
+
+
+test('ladder save allows distinct efforts but rejects duplicate variants and stale drafts',()=>{
+  const ctl=openController(':memory:',()=>{});
+  try {
+    const previous=ctl.ladder();
+    const {tickets}=ctl.updateModelCatalog('codex',[{model:'gpt-fixture',label:'Fixture',efforts:['low','max']}]);
+    const [low,max]=tickets.filter(item=>item.model==='gpt-fixture');
+    assert.throws(()=>ctl.replaceLadder({previous,order:[...previous,low.id,low.id]}),/不能重复/);
+    assert.deepEqual(ctl.ladder(),previous);
+    const order=[...previous,max.id,low.id];
+    ctl.replaceLadder({previous,order});
+    assert.deepEqual(ctl.ladder(),order);
+    assert.throws(()=>ctl.replaceLadder({previous,order}),/已被修改/);
+    assert.equal(ctl.configureDispatch({roles:{actor:{...max,ticket:max.id,ceiling:max.id}}}).roles.actor.effort,'max');
+  } finally { ctl.close(); }
+});
+
+test('effort probe skips published variants, coalesces unknown models, and caches the result',async()=>{
+  const bodies=[];
+  let verifies=true;
+  const runners=createRunners({fetcher:async(_url,request)=>{
+    const body=JSON.parse(request.body);
+    bodies.push(body);
+    const reasoning=body.reasoning_effort && verifies?8:64;
+    return Response.json({usage:{completion_tokens_details:{reasoning_tokens:reasoning}},
+      choices:[{finish_reason:'stop',message:{content:'{"answer":7}'}}]});
+  }});
+  const ctl=openController(':memory:',runners.run);
+  try {
+    runners.configure('siliconflow',{key:'test-key'});
+    ctl.updateModelCatalog('siliconflow',[{model:'fixture/observed'},{model:'fixture/unknown'}]);
+    const resolve=model=>ctl.resolveEffort('siliconflow',model,runners.probeEffort);
+    assert.equal((await resolve('zai-org/GLM-5.3-Flash')).status,'known');
+    assert.equal(bodies.length,0);
+    const results=await Promise.all([resolve('fixture/observed'),resolve('fixture/observed')]);
+    assert.deepEqual(results.map(item=>item.status),['observed','observed']);
+    assert.equal(bodies.length,2);
+    assert.equal(bodies[1].reasoning_effort,'low');
+    assert.equal((await resolve('fixture/observed')).status,'observed');
+    assert.equal(bodies.length,2);
+    const ticket=ctl.modelCatalog().tickets.find(item=>item.model==='fixture/observed' && item.effort==='low');
+    ctl.changeLadder({action:'add',id:ticket.id});
+    ctl.updateModelCatalog('siliconflow',[{model:'fixture/unknown'}]);
+    assert.ok(ctl.ladder().includes(ticket.id));
+    verifies=false;
+    assert.equal((await resolve('fixture/unknown')).status,'inconclusive');
+    assert.equal((await resolve('fixture/unknown')).status,'inconclusive');
+    assert.equal(bodies.length,4);
+    assert.ok(!ctl.modelCatalog().tickets.some(item=>item.model==='fixture/unknown' && item.effort));
+  } finally {ctl.close();}
+});
+
+test('saving the ladder atomically migrates global role defaults and ceilings by rank',()=>{
+  const ctl=openController(':memory:',()=>{});
+  try {
+    const previous=ctl.ladder();
+    const previousRole=ctl.settings().roles.critic;
+    const oldDefault=previous.indexOf('sol-low');
+    const oldCeiling=previous.indexOf('sol-high');
+    ctl.configureDispatch({roles:{critic:{...previousRole,model:'gpt-6.2-sol',ticket:'sol-low',ceiling:'sol-high'}}});
+    const original=ctl.submit({title:'Historical',design:'Frozen routing',mode:'live'},[{id:'codex',model:'gpt-6.2-sol'}]);
+    const next=['deepseek','siliconflow'];
+    ctl.replaceLadder({previous,order:next});
+    const policy=ctl.settings();
+    const critic=policy.roles.critic;
+    assert.equal(critic.ticket,next[Math.min(oldDefault,next.length-1)]);
+    assert.equal(critic.ceiling,next[Math.min(oldCeiling,next.length-1)]);
+    const selected=modelTickets.find(ticket=>ticket.id===critic.ticket);
+    assert.equal(critic.provider,selected.provider);
+    assert.equal(critic.model,selected.model);
+    assert.equal(critic.effort,selected.effort);
+    assert.equal(ctl.get(original.id).policy.roles.critic.ticket,'sol-low');
   } finally {ctl.close();}
 });

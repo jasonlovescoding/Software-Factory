@@ -39,7 +39,9 @@
       "id": "deepseek",
       "provider": "deepseek",
       "model": "deepseek-flash",
-      "label": "DeepSeek Flash"
+      "label": "DeepSeek Flash",
+      "defaultEffortLabel": "不思考",
+      "optionalEfforts": ["low", "high", "max"]
     },
     {
       "id": "sf-deepseek",
@@ -51,7 +53,9 @@
       "id": "siliconflow",
       "provider": "siliconflow",
       "model": "zai-org/GLM-5.3-Flash",
-      "label": "GLM-5.3 Flash"
+      "label": "GLM-5.3 Flash",
+      "optionalEfforts": ["low", "high", "max"],
+      "experimentalEfforts": ["low", "high", "max"]
     },
     {
       "id": "sf-qwen35",

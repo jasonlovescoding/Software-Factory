@@ -12,7 +12,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 button,select,input,textarea{border:1px solid #b8c4c9;border-radius:4px;background:white}
 button{cursor:pointer;padding:5px 11px;font-weight:550}
 button:hover{background:#eff4f2;border-color:#81958d}
-button:disabled{opacity:.6;cursor:wait}
+button:disabled{opacity:.6;cursor:default}
+button[aria-busy="true"]{cursor:wait}
 :focus-visible{outline:3px solid #4086b6;outline-offset:2px}
 .primary{background:var(--green);color:white;border-color:var(--green)}
 .primary:hover{background:#104f36;color:white}
@@ -169,7 +170,13 @@ legend{font:600 13px var(--mono);color:#235c45}
 #ladderPool[hidden] { display: none; }
 #ladderPool label { display: grid; gap: 5px; min-width: 0; }
 #ladderPool :is(select, input) { width: 100%; min-width: 0; }
-#ladderPool > label:nth-child(3) { grid-column: 1 / 3; grid-row: 2; }
+#ladderPool > .ladder-effort { grid-column: 1 / 3; grid-row: 2; }
+#ladderPool > .ladder-effort[hidden] { display: none; }
+.model-picker { position:relative; min-width:0; }
+.model-picker-choices { position:absolute; z-index:3; inset:100% 0 auto; max-height:220px; overflow:auto; background:var(--paper); border:1px solid var(--line); border-radius:6px; box-shadow:0 4px 12px #0002; }
+.model-picker-option, .model-picker-choices p { padding:6px 9px; overflow-wrap:anywhere; }
+.model-picker-option { cursor:pointer; }
+.model-picker-option:hover, .model-picker-option[aria-selected="true"] { background:#eef4f1; }
 #ladderPool > button:nth-child(4) { grid-column: 3; grid-row: 1; }
 #ladderPool > button:nth-child(5) { grid-column: 3; grid-row: 2; }
 @media (max-width: 560px) {

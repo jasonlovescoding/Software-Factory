@@ -1,6 +1,7 @@
 import { codexExecArgs, codexExecutionDiagnostic } from './codex-exec.mjs';
 import { plannerContract } from './plan-contract.mjs';
 import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,6 +139,45 @@ function cliCommand(args, { cwd, prompt = '', timeout = 120000, cancelSignal } =
   });
 }
 
+async function discoverCodexModels() {
+  const env={...process.env};
+  for (const name of ['CODEX_API_KEY','OPENAI_API_KEY','DEEPSEEK_API_KEY','SILICONFLOW_API_KEY']) delete env[name];
+  return new Promise((resolve,reject)=>{
+    const child=spawn(process.env.FACTORY_CODEX_EXECUTABLE || 'codex',['app-server','--listen','stdio://'],
+      {env,windowsHide:true,stdio:['pipe','pipe','ignore'],signal:AbortSignal.timeout(10000)});
+    const lines=createInterface({input:child.stdout});
+    const failure=()=>reject(new Error('读取 Codex 模型与推理强度失败'));
+    const send=message=>child.stdin.write(JSON.stringify(message)+'\n');
+    const models=[];
+    const request=cursor=>send({id:2,method:'model/list',params:{limit:100,...(cursor ? {cursor} : {})}});
+    child.on('error',failure);
+    child.on('close',failure);
+    child.stdin.on('error',failure);
+    lines.on('line',line=>{
+      let message;
+      try { message=JSON.parse(line); } catch { return; }
+      if (message.id===1 && message.result) {
+        send({method:'initialized'});
+        request();
+      } else if (message.id===2 && Array.isArray(message.result?.data)) {
+        models.push(...message.result.data);
+        if (message.result.nextCursor && models.length<1000) {
+          request(message.result.nextCursor);
+          return;
+        }
+        resolve(models.filter(item=>!item.hidden && typeof item.model==='string' && /^[a-zA-Z0-9./:_-]{1,120}$/.test(item.model))
+          .map(item=>({model:item.model,label:item.displayName || item.model,
+            efforts:(item.supportedReasoningEfforts ?? []).map(level=>level.reasoningEffort).filter(effort=>/^[a-z][a-z0-9_-]{0,23}$/.test(effort))})));
+        child.kill();
+      } else if (message.id===1 || message.id===2) {
+        failure();
+        child.kill();
+      }
+    });
+    send({id:1,method:'initialize',params:{clientInfo:{name:'software-factory',version:'0.1.0'}}});
+  });
+}
+
 export async function codexLoginStatus() {
   const result = await cliCommand(['login', 'status'], { timeout: 10000 });
   return { connected: result.code === 0, chatgpt: /Logged in using ChatGPT/i.test(result.stdout + result.stderr) };
@@ -198,7 +238,7 @@ export async function runCodex(model, phase, prompt, effort, { workspace, write=
   } finally { if (!workspace) rmSync(cwd, { recursive: true, force: true }); }
 }
 
-async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSignal) {
+async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSignal, effort) {
   const started=performance.now();
   const deadline=AbortSignal.timeout(timeoutMs);
   const signal=cancelSignal ? AbortSignal.any([deadline,cancelSignal]) : deadline;
@@ -210,7 +250,12 @@ async function runHttp(provider, config, prompt, fetcher, timeoutMs, cancelSigna
   if (config.key) headers.Authorization = 'Bearer ' + config.key;
   const body = { model: config.model, messages: [{ role: 'user', content: prompt }],
     max_tokens: 2300, response_format: { type: 'json_object' }, stream: false };
-  if (provider === 'deepseek') body.thinking = { type: 'disabled' };
+  const reasoningEffort=['deepseek','siliconflow'].includes(provider) && ['low','high','max'].includes(effort) ? effort : null;
+  if (provider==='deepseek') body.thinking={type:reasoningEffort ? 'enabled' : 'disabled'};
+  if (reasoningEffort) {
+    body.reasoning_effort=reasoningEffort;
+    if (provider==='siliconflow') body.enable_thinking=true;
+  }
   let response;
   try {
     response = await fetcher(config.endpoint, {
@@ -282,12 +327,50 @@ export function createRunners({ fetcher = fetch, timeoutMs = 90000 } = {}) {
     const prompt = promptFor(phase, context);
     const profile = context.modelProfile;
     const model = profile?.model || config.model;
-    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images,signal}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs,signal);
+    return config.type === 'cli' ? runCodex(model, phase, prompt, profile?.effort,{images,signal}) : runHttp(id, { ...config, model }, prompt, fetcher, timeoutMs,signal,profile?.effort);
   };
   run.available = available;
   return {
     run, list,
+    async probeEffort(id,model) {
+      if (!['siliconflow','deepseek'].includes(id)) return {status:'unavailable'};
+      const config=get(id);
+      if (!config.key) return {status:'unconfigured'};
+      const question='Return only JSON {"answer":N}. What is the smallest positive integer divisible by 7 and equal to 2 modulo 5?';
+      const query=async effort=>{
+        const body={model,messages:[{role:'user',content:question}],max_tokens:192,stream:false,
+          ...(id==='deepseek' ? {thinking:{type:'enabled'}} : {enable_thinking:true})};
+        if (effort) body.reasoning_effort=effort;
+        const response=await fetcher(config.endpoint,{method:'POST',redirect:'error',signal:AbortSignal.timeout(6500),
+          headers:{Authorization:'Bearer '+config.key,'Content-Type':'application/json'},body:JSON.stringify(body)});
+        if (!response.ok) return {http:response.status};
+        const packet=await response.json();
+        const choice=packet.choices?.[0];
+        const reasoning=packet.usage?.completion_tokens_details?.reasoning_tokens;
+        let correct=false;
+        try {
+          correct=choice.finish_reason==='stop' &&
+            JSON.parse(choice.message.content.trim().replace(/^```(?:json)?\s*|\s*```$/g,'')).answer===7;
+        } catch {}
+        return {http:response.status,reasoning,correct};
+      };
+      try {
+        const baseline=await query();
+        if ([401,403].includes(baseline.http)) return {status:'unconfigured'};
+        if (baseline.http!==200 || !baseline.correct || !Number.isInteger(baseline.reasoning) || baseline.reasoning<24) {
+          return {status:'inconclusive'};
+        }
+        const low=await query('low');
+        if ([401,403].includes(low.http)) return {status:'unconfigured'};
+        if (low.correct && Number.isInteger(low.reasoning) && low.reasoning>=0 &&
+            low.reasoning<=baseline.reasoning/2 && baseline.reasoning-low.reasoning>=16) {
+          return {status:'observed',baseline:baseline.reasoning,low:low.reasoning};
+        }
+        return {status:'inconclusive'};
+      } catch { return {status:'inconclusive'}; }
+    },
     async discoverModels(id) {
+      if (id==='codex') return discoverCodexModels();
       if(!['siliconflow','deepseek'].includes(id)) throw new Error('该服务商不支持刷新模型目录');
       const config=get(id);
       if(!config.key) throw new Error('请先配置此服务商的 API Key');

@@ -91,7 +91,12 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       ['/api/submit', body => ctl.submit(body, runners.list())],
       ['/api/task-feedback', body => ctl.submitTaskFeedback(body)],
       ['/api/ladder', body => ctl.reorder(body.order)],
+      ['/api/ladder-save', body => ctl.replaceLadder(body)],
       ['/api/ladder-membership', body => ctl.changeLadder(body)],
+      ['/api/model-effort-resolve', async body => ({
+        ...await ctl.resolveEffort(body.provider,body.model,runners.probeEffort),
+        catalog:ctl.modelCatalog(),
+      })],
       ['/api/model-catalog-refresh', async body => ctl.updateModelCatalog(body.provider,await runners.discoverModels(body.provider))],
       ['/api/probe', body => runners.probe(body.id, body.model)],
       ['/api/archive', body => ctl.archive(body.id, body.archived)],

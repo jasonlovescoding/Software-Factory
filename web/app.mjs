@@ -6,7 +6,7 @@ const states = {
   awaiting_candidate:'待登记候选', merge_queued:'合入排队', merge_deferred:'已退出合入队列', integration_conflict:'集成返工', merge_blocked:'合入受阻', awaiting_merge:'待确认合入', closing:'收尾待完成', done:'已完成', superseded:'已替换', ready:'就绪', blocked:'等待依赖', acting:'执行中',
   submitted:'待审查', reviewing:'审查中', accepted:'已通过', failed:'任务失败',
 };
-let catalog, ticketOrder = [];
+let catalog, ticketOrder = [], ladderDraft = [];
 const health = new Map();
 let probing = false;
 function providerName(id) { return catalog.providers[id].label; }
@@ -864,7 +864,7 @@ function renderDispatch(policy) {
     const ceiling=add(add(group,'label','最高允许档位'),'select','');
     const available=ticketOrder.map(id=>catalog.tickets.find(ticket=>ticket.id===id));
     for (const [index,ticket] of available.entries()) {
-      const label=(index+1)+' · '+ticket.label+' / '+providerName(ticket.provider);
+      const label=(index+1)+' · '+ticketDisplay(ticket)+' / '+providerName(ticket.provider);
       add(model,'option',label).value=ticket.id;
       add(ceiling,'option',label).value=ticket.id;
     }
@@ -901,22 +901,52 @@ function renderDispatch(policy) {
   };
 }
 
-async function reorderTicket(id, target) {
-  if (!id || id===target || !ticketOrder.includes(id)) return;
-  const order = ticketOrder.filter(item=>item!==id);
-  order.splice(ticketOrder.indexOf(target),0,id);
-  try { ticketOrder=await api('ladder',{order}); renderTickets(); renderDispatch(await api('dispatch')); }
-  catch(error) { modalError($('ladderStatus'),error); }
+function reorderTicket(index,target) {
+  if (!Number.isInteger(index) || index===target || !ladderDraft[index]) return;
+  const [id]=ladderDraft.splice(index,1);
+  ladderDraft.splice(target,0,id);
+  renderTickets();
 }
 
-async function changeLadder(actionName,id) {
+function syncLadderActions() {
+  const dirty=JSON.stringify(ladderDraft)!==JSON.stringify(ticketOrder);
+  const saving=$('saveLadder').getAttribute('aria-busy')==='true';
+  $('saveLadder').disabled=saving || !dirty;
+  $('discardLadder').disabled=saving || !dirty;
+  $('saveLadder').title=!dirty ? '没有待保存的修改' : '';
+  $('discardLadder').title=!dirty ? '没有可撤销的修改' : '';
+}
+
+async function saveLadder() {
+  const button=$('saveLadder');
+  button.setAttribute('aria-busy','true');
+  button.textContent='正在保存…';
+  syncLadderActions();
   try {
-    ticketOrder=await api('ladder-membership',{action:actionName,id});
+    ticketOrder=await api('ladder-save',{order:ladderDraft,previous:ticketOrder});
+    ladderDraft=[...ticketOrder];
     renderTickets();
     renderDispatch(await api('dispatch'));
-    $('ladderStatus').textContent='';
-    return true;
-  } catch(error) { modalError($('ladderStatus'),error);return false; }
+    $('ladderStatus').textContent='梯度已保存，全局路由已按档位更新。';
+  } catch(error) { modalError($('ladderStatus'),error); }
+  finally {
+    button.removeAttribute('aria-busy');
+    button.textContent='保存梯度';
+    syncLadderActions();
+  }
+}
+
+function isExperimentalEffort(ticket) {
+  return Boolean(ticket.effort && (ticket.probed || ticket.experimentalEfforts?.includes(ticket.effort)));
+}
+
+function ticketDisplay(ticket) {
+  return ticket.label+(isExperimentalEffort(ticket) ? '（试验）' : '');
+}
+
+function effortLabel(ticket) {
+  if (!ticket.effort) return ticket.defaultEffortLabel ?? '服务商默认';
+  return ticket.effort+(isExperimentalEffort(ticket) ? '（试验）' : '');
 }
 
 function openLadderPool() {
@@ -929,11 +959,33 @@ function openLadderPool() {
   provider.setAttribute('aria-label','服务商');
   for(const [id,item] of Object.entries(catalog.providers)) add(provider,'option',item.label).value=id;
   provider.value='siliconflow';
-  const filter=add(add(pool,'label','搜索模型'),'input','');
-  filter.type='search';
-  const model=add(add(pool,'label','可新增模型'),'select','');
-  model.setAttribute('aria-label','可新增模型');
-  const refreshDirectory=action(pool,'刷新服务商目录',async()=>{
+  const picker=add(pool,'div','','model-picker');
+  const model=add(add(picker,'label','可新增模型'),'input','');
+  model.setAttribute('role','combobox');
+  model.setAttribute('aria-autocomplete','list');
+  model.setAttribute('aria-expanded','false');
+  model.setAttribute('aria-controls','ladderModelChoices');
+  model.placeholder='选择或搜索模型';
+  model.autocomplete='off';
+  const choices=add(picker,'div','','model-picker-choices');
+  choices.id='ladderModelChoices';
+  choices.setAttribute('role','listbox');
+  choices.setAttribute('aria-label','模型选项');
+  choices.hidden=true;
+  let selectedModel, visibleModels=[], activeIndex=-1;
+  const effortField=add(pool,'label','推理强度','ladder-effort');
+  const effort=add(effortField,'select','');
+  effort.setAttribute('aria-label','新增模型的推理强度');
+  const effortOptions=()=>{
+    effort.replaceChildren();
+    for (const ticket of catalog.tickets.filter(item=>item.provider===provider.value && item.model===selectedModel?.model)) {
+      add(effort,'option',effortLabel(ticket)).value=ticket.id;
+    }
+    effortField.hidden=!selectedModel;
+    effort.disabled=effort.options.length<2;
+    submit.disabled=checkingEffort || !effort.value;
+  };
+  const refreshDirectory=action(pool,'刷新模型',async()=>{
     const selected=provider.value;
     refreshDirectory.disabled=true;
     $('ladderStatus').textContent='正在查询 '+providerName(selected)+' 的模型目录…';
@@ -941,28 +993,103 @@ function openLadderPool() {
       catalog=await api('model-catalog-refresh',{provider:selected});
       renderPool();
       const count=catalog.tickets.filter(item=>item.provider===selected && item.discovered && !ticketOrder.includes(item.id)).length;
-      $('ladderStatus').textContent=providerName(selected)+' 目录已刷新，候选池有 '+count+' 项来自服务商。';
+      $('ladderStatus').textContent=providerName(selected)+' 已刷新，另有 '+count+' 个可添加档位。';
     } catch(error) {
       modalError($('ladderStatus'),error);
     } finally {
-      refreshDirectory.disabled=!['siliconflow','deepseek'].includes(provider.value);
+      refreshDirectory.disabled=!['codex','siliconflow','deepseek'].includes(provider.value);
     }
   });
-  const submit=action(pool,'加入梯度',async()=>{
-    if(await changeLadder('add',model.value)) renderPool();
-  },true);
-  function renderPool() {
-    model.replaceChildren();
-    const query=filter.value.trim().toLowerCase();
-    const choices=catalog.tickets.filter(item=>item.provider===provider.value && !ticketOrder.includes(item.id) &&
-      (item.label+' '+item.model).toLowerCase().includes(query));
-    for(const item of choices) add(model,'option',item.label+' · '+item.model+(item.discovered?'（服务商目录）':'')).value=item.id;
-    if(!choices.length) add(model,'option',query?'没有匹配的候选':'此服务商暂无可新增模型').value='';
-    submit.disabled=!choices.length;
-    refreshDirectory.disabled=!['siliconflow','deepseek'].includes(provider.value);
+  let checkingEffort=false;
+  const submit=action(pool,'加入草稿',async()=>{
+    const selected=effort.value;
+    const service=provider.value;
+    const modelId=selectedModel?.model;
+    const variants=catalog.tickets.filter(ticket=>ticket.provider===service && ticket.model===modelId);
+    if (variants.some(ticket=>ticket.effort) || !['siliconflow','deepseek'].includes(service)) {
+      ladderDraft.push(selected);
+      $('ladderStatus').textContent='';
+      renderTickets();
+      return;
+    }
+    checkingEffort=true;
+    submit.disabled=true;
+    $('ladderStatus').textContent='正在检查 '+modelId+' 的推理档位…';
+    try {
+      const result=await api('model-effort-resolve',{provider:service,model:modelId});
+      catalog=result.catalog;
+      if (result.status==='observed' || result.status==='known') {
+        if (provider.value===service && selectedModel?.model===modelId) effortOptions();
+        $('ladderStatus').textContent='可选推理档位已更新。选好档位后再次加入草稿。';
+        return;
+      }
+      ladderDraft.push(selected);
+      $('ladderStatus').textContent=result.status==='unconfigured'
+        ? '连接未配置，已用服务商默认加入草稿。'
+        : '探测未确认推理档位，已用服务商默认加入草稿。';
+      renderTickets();
+    } catch(error) { modalError($('ladderStatus'),error); }
+    finally { checkingEffort=false;submit.disabled=!effort.value; }
+  });
+  function showChoices(open) {
+    choices.hidden=!open;
+    model.setAttribute('aria-expanded',String(open));
+    if (!open) model.removeAttribute('aria-activedescendant');
   }
-  provider.onchange=()=>{filter.value='';renderPool();};
-  filter.oninput=renderPool;
+
+  function selectModel(item) {
+    selectedModel=item;
+    model.value=item.model;
+    showChoices(false);
+    effortOptions();
+  }
+
+  function renderChoices() {
+    const query=selectedModel ? '' : model.value.trim().toLowerCase();
+    visibleModels=catalog.models.filter(item=>item.provider===provider.value &&
+      (item.label+' '+item.model).toLowerCase().includes(query));
+    choices.replaceChildren();
+    activeIndex=-1;
+    model.removeAttribute('aria-activedescendant');
+    for (const [index,item] of visibleModels.entries()) {
+      const option=add(choices,'div',item.label===item.model ? item.model : item.label+' · '+item.model,'model-picker-option');
+      option.id='ladderModelOption-'+index;
+      option.setAttribute('role','option');
+      option.setAttribute('aria-selected','false');
+      option.onmousedown=event=>event.preventDefault();
+      option.onclick=()=>selectModel(item);
+    }
+    if (!visibleModels.length) add(choices,'p','没有匹配的模型','muted');
+  }
+
+  function renderPool() {
+    effortOptions();
+    if (!choices.hidden) renderChoices();
+    refreshDirectory.disabled=!['codex','siliconflow','deepseek'].includes(provider.value);
+  }
+  const openChoices=()=>{if(choices.hidden){renderChoices();showChoices(true);}};
+  model.onfocus=openChoices;
+  model.onclick=openChoices;
+  model.onblur=()=>{showChoices(false);if(!selectedModel) model.value='';};
+  model.oninput=()=>{selectedModel=undefined;renderChoices();showChoices(true);effortOptions();};
+  model.onkeydown=event=>{
+    if (event.key==='Escape' && !choices.hidden) {
+      event.preventDefault();event.stopPropagation();showChoices(false);
+    } else if (event.key==='Enter' && !choices.hidden && visibleModels.length) {
+      event.preventDefault();selectModel(visibleModels[Math.max(activeIndex,0)]);
+    } else if (event.key==='ArrowDown' || event.key==='ArrowUp') {
+      event.preventDefault();
+      openChoices();
+      if (!visibleModels.length) return;
+      const delta=event.key==='ArrowDown' ? 1 : -1;
+      activeIndex=activeIndex<0 ? (delta===1 ? 0 : visibleModels.length-1) : (activeIndex+delta+visibleModels.length)%visibleModels.length;
+      for (const [index,option] of Array.from(choices.children).entries()) option.setAttribute('aria-selected',String(index===activeIndex));
+      const option=choices.children[activeIndex];
+      model.setAttribute('aria-activedescendant',option.id);
+      option.scrollIntoView({block:'nearest'});
+    }
+  };
+  provider.onchange=()=>{selectedModel=undefined;model.value='';showChoices(false);renderPool();};
   renderPool();
   provider.focus();
 }
@@ -970,7 +1097,8 @@ function openLadderPool() {
 function renderTickets() {
   const board=$('ladder');
   board.replaceChildren();
-  for (const [index,id] of ticketOrder.entries()) {
+  syncLadderActions();
+  for (const [index,id] of ladderDraft.entries()) {
     const ticket=catalog.tickets.find(item=>item.id===id);
     const connection=connections.find(item=>item.id===ticket.provider);
     const card=add(board,'article','','model-ticket');
@@ -978,15 +1106,23 @@ function renderTickets() {
     const grip=add(card,'span','⠿','ticket-grip');
     grip.title='拖动调整梯度'; grip.draggable=true;
     card.draggable=true;
-    card.ondragstart=event=>{event.dataTransfer.setData('text/plain',id);event.dataTransfer.effectAllowed='move';};
+    card.ondragstart=event=>{event.dataTransfer.setData('text/plain',String(index));event.dataTransfer.effectAllowed='move';};
     card.ondragover=event=>{event.preventDefault();card.classList.add('over');};
     card.ondragleave=()=>card.classList.remove('over');
-    card.ondrop=event=>{event.preventDefault();card.classList.remove('over');void reorderTicket(event.dataTransfer.getData('text/plain'),id);};
+    card.ondrop=event=>{event.preventDefault();card.classList.remove('over');const source=event.dataTransfer.getData('text/plain'); if (/^\d+$/.test(source)) reorderTicket(Number(source),index);};
     add(card,'b',String(index+1).padStart(2,'0'),'ticket-rank');
     const body=add(card,'div','','ticket-body');
     add(body,'small',providerName(ticket.provider));
-    add(body,'strong',ticket.label);
+    add(body,'strong',ticketDisplay(ticket));
     add(body,'code',ticket.model);
+    const variants=catalog.tickets.filter(item=>item.provider===ticket.provider && item.model===ticket.model);
+    if (variants.length>1) {
+      const effort=add(body,'select','');
+      effort.setAttribute('aria-label','第 '+(index+1)+' 档推理强度');
+      for (const item of variants) add(effort,'option',effortLabel(item)).value=item.id;
+      effort.value=id;
+      effort.onchange=()=>{ladderDraft[index]=effort.value;renderTickets();};
+    }
     add(body,'small',connection.endpoint || '本机 · codex exec','ticket-endpoint');
     const controls=add(card,'div','','ticket-controls');
     const status=health.get(id);
@@ -995,15 +1131,13 @@ function renderTickets() {
     if(status?.at) badge.title='上次检查 '+new Date(status.at).toLocaleString();
     const moves=add(controls,'div','','ticket-moves');
     for (const [delta,symbol,label] of [[-1,'↑','上移'],[1,'↓','下移']]) {
-      const move=action(moves,symbol,()=>reorderTicket(id,ticketOrder[index+delta]));
+      const move=action(moves,symbol,()=>reorderTicket(index,index+delta));
       move.setAttribute('aria-label',label+' '+ticket.label);
-      move.disabled=!ticketOrder[index+delta];
+      move.disabled=!ladderDraft[index+delta];
     }
-    const remove=action(moves,'移出',async()=>{
-      if(await changeLadder('remove',id) && !$('ladderPool').hidden) {
-        $('ladderPool').hidden=true;
-        openLadderPool();
-      }
+    const remove=action(moves,'移出',()=>{
+      ladderDraft.splice(index,1);
+      renderTickets();
     });
     remove.setAttribute('aria-label','移出 '+ticket.label);
   }
@@ -1093,9 +1227,16 @@ if (typeof document !== 'undefined') {
   };
   $('probeAll').onclick=()=>checkTickets(true);
   $('addLadderTicket').onclick=openLadderPool;
+  $('saveLadder').onclick=saveLadder;
+  $('discardLadder').onclick=()=>{
+    ladderDraft=[...ticketOrder];
+    $('ladderStatus').textContent='';
+    renderTickets();
+  };
   $('settings').onclick=async()=>{
     try {
       [connections,catalog,ticketOrder]=await Promise.all([api('connections'),api('catalog'),api('ladder')]);
+      ladderDraft=[...ticketOrder];
       renderSettings();
       $('connections').showModal();
       if (!$('servicesPane').hidden) void checkTickets();

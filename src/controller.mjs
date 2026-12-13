@@ -29,9 +29,9 @@ const phases = ['planner', 'actor', 'critic'];
 
 export const modelTickets = catalog.models.flatMap(model => {
   const efforts = catalog.providers[model.provider].efforts;
-  return efforts.length ? [...efforts].reverse().map(effort => ({
-    ...model, id: model.id + '-' + effort, effort, label: model.label + ' · ' + effort,
-  })) : [{...model, effort: null}];
+  const variant = effort => ({...model, id:model.id+'-'+effort, effort, label:model.label+' · '+effort});
+  if (efforts.length) return [...efforts].reverse().map(variant);
+  return [{...model,effort:null},...(model.optionalEfforts ?? []).map(effort=>({...variant(effort),poolOnly:true}))];
 });
 const defaultTicket = {planner:'sol-medium', actor:'deepseek', critic:'sol-low'};
 
@@ -48,7 +48,7 @@ function configureRoleTickets(role, phase, order, connections = [], tickets=mode
   return {...role,ticket,ceiling};
 }
 
-function dispatchPolicy(input = {}) {
+function dispatchPolicy(input = {}, available=modelTickets) {
   const roles = Object.fromEntries(phases.map(phase => {
     const role = input.roles?.[phase] ?? {};
     const provider = role.provider ?? (phase === 'actor' ? 'deepseek' : 'codex');
@@ -56,9 +56,11 @@ function dispatchPolicy(input = {}) {
     const model = role.model?.trim() || '';
     if (model && !/^[a-zA-Z0-9./:_-]{1,120}$/.test(model)) throw new Error('模型 ID 格式错误');
     const levels = catalog.providers[provider].efforts;
+    const optionalEfforts=catalog.models.find(item=>item.provider===provider && item.model===model)?.optionalEfforts ?? [];
     const defaultEffort = phase === 'planner' ? 'medium' : 'low';
-    const effort = levels.length ? role.effort || (levels.includes(defaultEffort) ? defaultEffort : levels[0]) : null;
-    if (effort && !levels.includes(effort)) throw new Error('未知推理强度');
+    const effort = role.effort || (levels.length ? (levels.includes(defaultEffort) ? defaultEffort : levels[0]) : null);
+    if (effort && !levels.includes(effort) && !optionalEfforts.includes(effort) &&
+        !available.some(item=>item.provider===provider && item.model===model && item.effort===effort)) throw new Error('未知推理强度');
     return [phase, { provider, model, effort, ticket:role.ticket, ceiling:role.ceiling, maxCalls: bounded(role.maxCalls, phase === 'planner' ? 2 : 8, 40, 1) }];
   }));
   return {
@@ -137,9 +139,17 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS dispatch_settings (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS discovered_models (provider TEXT PRIMARY KEY, body TEXT NOT NULL)');
-  const settings = () => dispatchPolicy(JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=1').get()?.body ?? '{}'));
+  db.exec('CREATE TABLE IF NOT EXISTS effort_probes (provider TEXT NOT NULL, model TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(provider,model))');
+  const settings = () => dispatchPolicy(JSON.parse(db.prepare('SELECT body FROM dispatch_settings WHERE id=1').get()?.body ?? '{}'),tickets());
   const readDiscovered=db.prepare('SELECT body FROM discovered_models');
-  const tickets=()=>[...modelTickets,...readDiscovered.all().flatMap(row=>JSON.parse(row.body))];
+  const readProbes=db.prepare('SELECT body FROM effort_probes');
+  const tickets=()=>{
+    const known=[...modelTickets,...readDiscovered.all().flatMap(row=>JSON.parse(row.body))];
+    const observed=readProbes.all().flatMap(row=>JSON.parse(row.body).ticket ?? []);
+    return [...known,...observed.filter(probe=>known.some(ticket=>ticket.provider===probe.provider && ticket.model===probe.model) &&
+      !known.some(ticket=>ticket.provider===probe.provider && ticket.model===probe.model && ticket.effort===probe.effort))];
+  };
+  const pendingEffortProbes=new Map();
   const allTicketIds=()=>tickets().map(ticket=>ticket.id);
   const defaultOrder = modelTickets.filter(ticket=>!ticket.poolOnly).map(ticket => ticket.id);
   const ladder = () => {
@@ -162,7 +172,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if (Object.values(startupDefaults.roles).some(role=>order.indexOf(role.ticket)<order.indexOf(role.ceiling))) {
         saveLadder([...new Set([...defaultOrder,...order])]);
       }
-      saveSetting.run(1,JSON.stringify(dispatchPolicy(policy)));
+      saveSetting.run(1,JSON.stringify(dispatchPolicy(policy,tickets())));
       saveSetting.run(3,startupDefaults.id);
       db.exec('COMMIT');
     } catch(error) {
@@ -895,24 +905,60 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   return {
     get, list, tick, settings, ladder,
     modelCatalog() {
-      return {...catalog,models:[...catalog.models,...readDiscovered.all().flatMap(row=>JSON.parse(row.body))],tickets:tickets()};
+      const available=tickets();
+      const models=new Map(catalog.models.map(model=>[JSON.stringify([model.provider,model.model]),model]));
+      for (const ticket of available) {
+        const key=JSON.stringify([ticket.provider,ticket.model]);
+        if (!models.has(key)) models.set(key,{provider:ticket.provider,model:ticket.model,
+          label:ticket.modelLabel ?? ticket.label,discovered:true});
+      }
+      return {...catalog,models:[...models.values()],tickets:available};
+    },
+    async resolveEffort(provider,model,probe) {
+      const matching=tickets().filter(ticket=>ticket.provider===provider && ticket.model===model);
+      if (!matching.length) throw new Error('请选择模型池中的模型');
+      if (matching.some(ticket=>ticket.effort && !ticket.probed)) return {status:'known'};
+      const cached=JSON.parse(db.prepare('SELECT body FROM effort_probes WHERE provider=? AND model=?')
+        .get(provider,model)?.body ?? 'null');
+      if (cached?.ticket || (cached && Date.now()-cached.at<24*60*60*1000)) return {status:cached.status};
+      const key=JSON.stringify([provider,model]);
+      if (pendingEffortProbes.has(key)) return pendingEffortProbes.get(key);
+      const pending=(async ()=>{
+        const result=await probe(provider,model);
+        if (!['observed','inconclusive'].includes(result.status)) return result;
+        const base=matching[0];
+        if (result.status==='observed') {
+          const id=provider+'-api-'+createHash('sha256').update(JSON.stringify([model,'low'])).digest('hex').slice(0,20);
+          result.ticket={...base,id,effort:'low',label:base.label+' · low',poolOnly:true,probed:true};
+        }
+        db.prepare('INSERT OR REPLACE INTO effort_probes VALUES (?,?,?)')
+          .run(provider,model,JSON.stringify({...result,at:Date.now()}));
+        return {status:result.status};
+      })();
+      pendingEffortProbes.set(key,pending);
+      try { return await pending; }
+      finally { pendingEffortProbes.delete(key); }
     },
     updateModelCatalog(provider,models) {
-      if(!['siliconflow','deepseek'].includes(provider) || !Array.isArray(models)) throw new Error('无效服务商模型目录');
+      if(!['codex','siliconflow','deepseek'].includes(provider) || !Array.isArray(models)) throw new Error('无效服务商模型目录');
       const current=ladder();
-      const byModel=new Map();
-      for(const item of tickets()) {
-        if(item.provider===provider && item.discovered && current.includes(item.id)) byModel.set(item.model,item);
+      const available=tickets();
+      const activeModels=new Set(available.filter(item=>item.provider===provider && item.probed && current.includes(item.id)).map(item=>item.model));
+      const discovered=new Map(available.filter(item=>item.provider===provider && item.discovered && !item.probed &&
+        (current.includes(item.id) || activeModels.has(item.model))).map(item=>[item.id,item]));
+      for(const {model,label,efforts} of models) {
+        const variants=provider==='codex' && efforts?.length ? efforts : [null];
+        for (const effort of variants) {
+          if (modelTickets.some(ticket=>ticket.provider===provider && ticket.model===model && ticket.effort===effort)) continue;
+          const key=effort===null ? model : JSON.stringify([model,effort]);
+          const id=provider+'-api-'+createHash('sha256').update(key).digest('hex').slice(0,20);
+          const name=typeof label==='string' ? label : model;
+          discovered.set(id,{id,provider,model,label:effort ? name+' · '+effort : name,modelLabel:name,effort,discovered:true,poolOnly:true});
+        }
       }
-      for(const {model,label} of models) {
-        if(modelTickets.some(ticket=>ticket.provider===provider && ticket.model===model)) continue;
-        const id=provider+'-api-'+createHash('sha256').update(model).digest('hex').slice(0,20);
-        byModel.set(model,{id,provider,model,label,effort:null,discovered:true,poolOnly:true});
-      }
-      db.prepare('INSERT OR REPLACE INTO discovered_models VALUES (?, ?)').run(provider,JSON.stringify([...byModel.values()]));
+      db.prepare('INSERT OR REPLACE INTO discovered_models VALUES (?, ?)').run(provider,JSON.stringify([...discovered.values()]));
       return this.modelCatalog();
     },
-    buildStatus:()=>candidateBuildStatus,
     submitTaskFeedback(input) {
       const run=get(input.id);
       const {task,record}=taskFeedbackRecord(run,input,{id:randomUUID(),at:new Date().toISOString()});
@@ -953,6 +999,40 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if(!reference) throw new Error('证据未登记');
       return readImage(run,reference);
     },
+    replaceLadder({order,previous}) {
+      const active=ladder();
+      if (!Array.isArray(previous) || JSON.stringify(previous)!==JSON.stringify(active)) {
+        throw new Error('梯度已被修改，请重新打开后再编辑');
+      }
+      const available=new Map(tickets().map(ticket=>[ticket.id,ticket]));
+      if (!Array.isArray(order) || !order.length || order.some(id=>!available.has(id))) {
+        throw new Error('请选择目录中的模型和推理强度');
+      }
+      const keys=order.map(id=>{
+        const {provider,model,effort}=available.get(id);
+        return JSON.stringify([provider,model,effort ?? null]);
+      });
+      if (new Set(keys).size!==keys.length) throw new Error('同一服务商、模型和推理强度不能重复');
+      const policy=settings();
+      const atNewRank=id=>order[Math.min(active.indexOf(id),order.length-1)];
+      for (const [phase,role] of Object.entries(policy.roles)) {
+        const effective=configureRoleTickets(role,phase,active,[],[...available.values()]);
+        const ticket=available.get(atNewRank(effective.ticket));
+        policy.roles[phase]={...role,ticket:ticket.id,ceiling:atNewRank(effective.ceiling),
+          provider:ticket.provider,model:ticket.model,effort:ticket.effort};
+      }
+      const next=dispatchPolicy(policy,[...available.values()]);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        saveLadder(order);
+        db.prepare('INSERT OR REPLACE INTO dispatch_settings VALUES (1, ?)').run(JSON.stringify(next));
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return order;
+    },
     reorder(order) {
       const active=ladder();
       if (!Array.isArray(order) || order.length !== active.length || !active.every(id => order.includes(id))) {
@@ -978,7 +1058,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       return next;
     },
     configureDispatch(input) {
-      const policy = dispatchPolicy(input);
+      const policy = dispatchPolicy(input,tickets());
       for (const role of Object.values(policy.roles)) {
         if (role.model && !tickets().some(item => item.provider === role.provider && item.model === role.model)) {
           throw new Error('请从该服务商的模型目录选择模型');
