@@ -110,3 +110,14 @@ test('price at dispatch remains reproducible when current prices differ',()=>{
   assert.deepEqual(total.recordedCosts.USD,{min:6,max:6});
   assert.notDeepEqual(total.costs.USD,total.recordedCosts.USD);
 });
+
+test('logs bind retries and resumes to the original revision even if a task ID is reused',async()=>{
+  const {logOrigin}=await import('../web/usage.mjs');
+  const first={id:'x',number:1,attempts:[{id:'a',phase:'actor',planSeq:1}]};
+  const run={plans:[{rev:1,version:{epoch:0,ver:0,rev:0},tasks:[first]},{rev:2,version:{epoch:0,ver:0,rev:1},tasks:[{...first,number:2}]}],
+    events:[{kind:'execution-paused',attemptId:'a'},{kind:'resumed'}]};
+  for(const e of run.events){
+    const x=logOrigin(run,e);
+    assert.equal(x.task.number,1);assert.equal(x.version,'epoch 0 / ver 0 / rev 0');assert.equal(x.role,'actor');
+  }
+});

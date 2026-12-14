@@ -5,6 +5,7 @@ export function checkDutySettings(current,next) {
       throw new Error('提高执行保护需要主创单独授权：'+key);
     }
   }
+  for(const key of ['seconds','tokens','costMicros','concurrency']) check('feature.'+key,current.feature?.[key]??0,next.feature?.[key]??0,true);
   for(const name of ['planner','actor','critic']) {
     const before=current.roles[name], after=next.roles[name];
     check(name+'.maxCalls',before.maxCalls,after.maxCalls);

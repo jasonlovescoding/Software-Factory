@@ -107,7 +107,7 @@ export function projectFactories({profiles,registry,identity,fetcher=fetch}) {
         } catch {return {designerThreadId,path,label:profile.label,online:false,runs:[]};}
       }));
     },
-    async forward(designerThreadId,path,method,body,signal,pageKey) {
+    async forward(designerThreadId,path,method,body,signal,pageKey,sameOrigin=false) {
       if(!registered.has(designerThreadId)) throw Error('工厂尚未登记');
       const profile=getProfile(designerThreadId);
       await checked(profile,signal);
@@ -116,7 +116,7 @@ export function projectFactories({profiles,registry,identity,fetcher=fetch}) {
         throw Error('此接口不在工作台开放范围内');
       }
       return fetchChild(profile,url.pathname+url.search,{method,signal,redirect:'error',
-        ...(method==='POST' ? {headers:{'Content-Type':'application/json',...(uuid.test(pageKey)?{'X-Factory-Page':pageKey}:{})},body:JSON.stringify(body)} : {})});
+        ...(method==='POST' ? {headers:{'Content-Type':'application/json',...(sameOrigin?{'Sec-Fetch-Site':'same-origin'}:{}),...(uuid.test(pageKey)?{'X-Factory-Page':pageKey}:{})},body:JSON.stringify(body)} : {})});
     },
   };
 }

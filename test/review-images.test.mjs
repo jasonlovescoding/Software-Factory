@@ -1,0 +1,55 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {openController} from '../src/controller.mjs';
+import {imageRegistry} from '../src/review-images.mjs';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+
+for(const reviewOnly of [true,false])test('report visual recovery, review only '+reviewOnly,async t=>{
+ const threadId=randomUUID(),dir=mkdtempSync(join(tmpdir(),'proof-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const file=join(dir,'image.png'),manifest=join(dir,'images.json');
+ const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+ writeFileSync(file,bytes);
+ const sha256=createHash('sha256').update(bytes).digest('hex');
+ let registry,actors=0;
+ const runner=Object.assign(async(phase,c,provider)=>{
+  if(phase==='planner')return {usage:{prompt_tokens:5,completion_tokens:7,total_tokens:12},plan:'SC-1',tasks:[{id:'inspect',title:'Inspect',instruction:'Check',criteria:'Verify',covers:['SC-1'],proof:'report'}]};
+  if(phase==='actor'){actors++;return {usage:{prompt_tokens:5,completion_tokens:7,total_tokens:12},report:'report'};}
+  if(!c.reviewImages)return {usage:{prompt_tokens:5,completion_tokens:7,total_tokens:12},accepted:null,failure:{kind:'verification_unavailable',criterion:'view'},reason:'missing view'};
+  assert.equal(provider,'codex');
+  assert.deepEqual(c.loadReviewImage(c.reviewImages[0]).bytes,bytes);
+  return {usage:{prompt_tokens:5,completion_tokens:7,total_tokens:12},accepted:true,reason:'VIEW1 inspected'};
+ },{available:()=>true,paidRequestShape:()=>({model:"deepseek-flash",inputTokens:5,outputCap:Infinity})});
+ const ctl=openController(':memory:',runner,{designerTitles:new Map([[threadId,'Designer']]),reviewImages:(s,id)=>registry(s,id)});
+ t.after(()=>ctl.close());
+ const {id}=ctl.submitDesignerDesign({designerThreadId:threadId,expectedPlanRev:0,design:'# Goal\n- SC-1 verify'},['codex','deepseek','siliconflow'].map(id=>({id})));
+ await ctl.drain();
+ const r=ctl.get(id);assert.ok(r.plans.length,r.notice||r.events.at(-1).message);const task=r.plans[0].tasks[0],last=task.attempts.at(-1);
+ const scope={runId:id,planRev:1,attemptId:last.id,actorAttemptId:last.actorAttemptId,taskId:task.id};
+ writeFileSync(manifest,JSON.stringify([{...scope,id:'VIEW1',name:'view',source:'viewer',sha256,file}]));
+ registry=imageRegistry(manifest);
+ assert.throws(()=>registry({...scope,attemptId:'wrong'},'VIEW1'));
+ const apply=opts=>ctl.standingAction({id,action:'execute',requestId:randomUUID(),note:'proof',taskId:task.id,planRev:1,dispatchRev:r.dispatchRev,attemptId:last.id,imageIds:['VIEW1'],reviewOnly,visualTicket:'sol-low',...opts},{threadId,messageId:randomUUID()});
+ await assert.rejects(apply({visualTicket:'deepseek-low'}),/Codex/);
+ await assert.rejects(apply({action:'disposition',outcome:'report_defect',interventionId:'stale'}),/事项/);
+ await apply({action:'disposition',outcome:'report_defect',interventionId:r.interventions[0].id,evidence:'missing'});
+ assert.equal(ctl.get(id).interventions[0].id,r.interventions[0].id);
+ const decision=ctl.get(id).standingDecisions.at(-1);
+ await ctl.flushDesignerWake(async()=>({threadId,turnId:'first'}));
+ const fix={...scope,interventionId:r.interventions[0].id,release:'test',summary:'test',reportId:decision.requestId,designerThreadId:threadId};
+ assert.equal(ctl.recordMaintenanceFix({...fix,attemptId:'wrong'}),false);
+ assert.equal(ctl.recordMaintenanceFix(fix),true);
+ assert.equal(ctl.recordMaintenanceFix(fix),false);
+ await ctl.flushDesignerWake(async()=>({threadId,turnId:'second'}));
+ assert.deepEqual(ctl.get(id).designerInboxReceipts.map(r=>r.turnId),['first','second']);
+ await apply({});
+ await ctl.drain();
+ const done=ctl.get(id);
+ assert.equal(done.state,'audit',done.notice||done.events.at(-1).message);
+ assert.equal(actors,reviewOnly?1:2);
+ assert.equal(done.plans[0].tasks[0].attempts.at(-1).reviewImages[0].sha256,sha256);
+ writeFileSync(file,'tampered');assert.throws(()=>registry(scope,'VIEW1'),/变化/);
+});

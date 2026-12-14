@@ -10,8 +10,8 @@ export function nextDagCoordinates(run,previous,patch) {
 
 function contract(task) {
   return {
-    id:task.id,title:task.title,instruction:task.instruction,criteria:task.criteria,
-    deps:task.deps,output:task.output,routing:task.routing,evidenceIds:task.evidenceIds,
+    visualCriteria:task.visualCriteria,id:task.id,title:task.title,instruction:task.instruction,criteria:task.criteria,
+    method:task.method,checks:task.checks,reuse:task.reuse,requires:task.requires,deps:task.deps,output:task.output,routing:task.routing,evidenceIds:task.evidenceIds,missingInputs:task.missingInputs,covers:task.covers,proof:task.proof,
     skills:Object.fromEntries(Object.entries(task.mountedSkills ?? {}).map(([role,items])=>[role,items.map(item=>item.id)])),
   };
 }
@@ -45,6 +45,7 @@ export function orchestrationPatch(result,previous,roots,usedIds) {
   const retained=previous.tasks.filter(task=>!replacements.has(task.id)).map(task=>{
     const definition=contract(task);
     definition.deps=[...new Set(task.deps.flatMap(dep=>replacements.get(dep) ?? [dep]))];
+    if(definition.requires)definition.requires=Object.fromEntries(task.deps.flatMap(dep=>(replacements.get(dep)??[dep]).map(id=>[id,definition.requires[dep]])));
     return definition;
   });
   return {definition:{plan:previous.markdown,tasks:[...retained,...result.tasks]},affected,

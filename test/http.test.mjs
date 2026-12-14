@@ -92,15 +92,15 @@ test('loopback managed duty sends the closeout via the Desktop bridge after Audi
     {plan:'Plan',tasks:[{id:'result',title:'Result',instruction:'Submit evidence',criteria:'Evidence exists'}]} :
     phase==='actor' ? {report:'Evidence'} : {accepted:true,reason:'Verified'},{available:()=>true});
   const ctl=openController(':memory:',runner,{designerTitles:new Map([[thread,'Designer']])});
-  const received=[];
-  const server=serveFactory(ctl,{list:()=>[]},{confirmOperator:async()=>true,designerSender:async message=>{
+  const received=[];let prompts=0,pageKey;
+  const server=serveFactory(ctl,{list:()=>[]},{confirmOperator:async()=>{prompts++;return false},designerSender:async message=>{
     received.push(message);
     return {threadId:message.threadId,turnId:'closeout-turn'};
   }});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+server.address().port;
   const post=async (path,body)=>{
-    const response=await fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const response=await fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',...(pageKey?{'X-Factory-Page':pageKey,'Sec-Fetch-Site':'same-origin'}:{})},body:JSON.stringify(body)});
     assert.equal(response.status,200);
     return response.json();
   };
@@ -115,9 +115,15 @@ test('loopback managed duty sends the closeout via the Desktop bridge after Audi
     const issue=ctl.get(run.id).interventions.find(issue=>issue.kind==='audit');
     assert.match(issue.recommendedMessage,/成功标准/);
     const reply={id:run.id,interventionId:issue.id,message:'请先核对这个回执。'};
+    const denied=await fetch(base+'/api/designer-delegate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reply)});
+    assert.equal(denied.status,403);
+    const stream=await fetch(base+'/api/run-events');
+    const reader=stream.body.getReader();let data='';
+    while(!pageKey){data+=new TextDecoder().decode((await reader.read()).value);pageKey=/operator-page\ndata: ([a-f0-9-]+)\n/.exec(data)?.[1]}
     const sent=await post('/api/designer-delegate',reply);
     assert.equal(sent.response,true);
     await post('/api/designer-delegate',reply);
+    await reader.cancel();pageKey=null;assert.equal(prompts,0);
     assert.equal(received.filter(message=>message.key===sent.key).length,1);
     assert.match(received.find(message=>message.key===sent.key).prompt,/请先核对这个回执/);
     assert.equal(ctl.get(run.id).interventions.find(item=>item.id===issue.id).kind,'audit');
@@ -315,7 +321,7 @@ test('portal registers an independently authenticated factory without a TCP list
       req.on('error',reject);req.end();
     });
     assert.equal(unauthorized,403);
-    const registry=projectFactories({identity:{port:4234},profiles:[{...identity,label:'Designer',designerThreadId:designer,pipeToken}],
+    const registry=projectFactories({identity:{port:4191},profiles:[{...identity,label:'Designer',designerThreadId:designer,pipeToken}],
       registry:join(directory,'registered.json')});
     await registry.register({designerThreadId:designer});
     const [entry]=await registry.list();
@@ -362,4 +368,24 @@ test('workbench grant is scoped to one live page and only routing and task feedb
     assert.equal(await post('dispatch',first,{maxRedoes:7}),403);
     assert.equal(ctl.settings().maxRedoes,5);
   }finally{stop.abort();server.closeAllConnections();server.close();ctl.close()}
+});
+
+test('approval tolerates a notification timer tick but rejects changed evidence and delivery state',async()=>{
+  const ctl=openController(':memory:',()=>{});
+  const run={candidateHead:'base',designerInboxReceipts:[{state:'unconfirmed',reconcileAfter:1}]};
+  let update,accepted=0;
+  const server=serveFactory({...ctl,get:()=>structuredClone(run),retryTask:()=>({accepted:++accepted})},{list:()=>[]},
+    {confirmOperator:async()=>{update();return true;}});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+server.address().port;
+  const post=()=>fetch(base+'/api/retry-task',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({id:'test'})});
+  try{
+    update=()=>run.designerInboxReceipts[0].reconcileAfter++;
+    assert.equal((await post()).status,200);
+    update=()=>run.candidateHead='changed';
+    assert.equal((await post()).status,400);
+    update=()=>run.designerInboxReceipts[0].state='delivered';
+    assert.equal((await post()).status,400);
+    assert.equal(accepted,1);
+  }finally{server.close();ctl.close();}
 });

@@ -120,8 +120,12 @@ export function taskWorkOrder(run, plan, task) {
   const markdown=[
     '# '+task.title,
     '任务：'+(task.number ? 'T-'+task.number+' · ' : '')+task.id+' · '+(plan.version ? 'epoch '+plan.version.epoch+' / ver '+plan.version.ver+' / rev '+plan.version.rev : '设计 rev '+run.designRev+' · 计划 rev '+plan.rev),
+    ...(task.covers?.length?['## 设计标准与证据\n\n'+task.covers.join(', ')+' · '+task.proof]:[]),
+    ...(task.method?['## 验证方式与证据\n\n'+task.proof,...Object.entries(task.requires).map(([id,why])=>'- '+id+' · '+why)]:[]),
+    ...(task.inherited?.length?['## 保留的验收条款\n\n'+task.inherited.map(c=>'- '+c.id+' · '+c.text).join('\n')]:[]),
     '## 执行要求\n\n'+task.instruction,
     '## 验收标准\n\n'+task.criteria,
+    ...(task.visualCriteria?['## 视觉验收\n\n'+task.visualCriteria]:[]),
     '## 输入\n\n'+['- 本任务登记的证据',...inputs].join('\n'),
     ...(skills.length ? ['## 挂载技能\n\n'+skills.join('\n')] : []),
     '## 交付\n\n'+({candidate:'Git 候选',both:'Git 候选和报告',report:'报告'}[task.output] ?? '报告')+'与可复验证据，由独立 Critic 按本任务验收。',
@@ -176,6 +180,7 @@ export function featureStatus(run) {
   });
   const result=status=>({status,blockedTasks:blocked.size});
   if(run.audit?.accepted===true || run.state==='done') return result('finished');
+  if(run.featureBlock) return result('fully blocked');
   if(run.operatorPause) return result(active || run.plannerInFlight ? 'partially blocked' : 'fully blocked');
   if(pendingAutomaticPatch(run)) return result('running');
   if(['waiting','needs_design','awaiting_candidate','audit','merge_blocked','merge_deferred','awaiting_merge'].includes(run.state)) {

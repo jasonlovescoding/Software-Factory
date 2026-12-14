@@ -46,6 +46,17 @@ test('secure viewport produces frame and cannot retrieve unlisted Git paths, hos
         await assert.rejects(page.context().newPage().then(p=>p.goto(remote,{timeout:5000})));
         return data;
       }});
+    const verifier=createStaticBrowserVerifier({chromium,chrome:browserPath,repo,output:join(parent,'views'),
+      profile:{canvas:{entry:'index.html',paths:['index.html','frame.js'],selector:'canvas',query:'?view=A',
+        recipe:{read:[],call:null,variants:[{}],compare:true}}}});
+    const runId='a'.repeat(36),reviewId='b'.repeat(36);
+    assert.equal(verifier.probe,undefined);
+    assert.deepEqual(verifier.availableViews('canvas'),['current-1','before-1']);
+    const first=await verifier.verify({runId,taskId:'canvas',attemptId:'original',revision},reviewId,undefined,{baseline:revision});
+    assert.equal(first.receipt.attemptId,'original');
+    assert.equal(first.observations[0].identicalPNG,true);
+    for(const name of ['before-1','current-1'])assert.equal(verifier.readReference(runId,reviewId,first,'browser-screenshot:'+name).sha256,first.screenshots[name].sha256);
+    assert.equal(verifier.readReference(runId,reviewId,first,'browser-receipt').sha256,first.receiptSha256);
     assert.deepEqual(report.evidence,{pixel:[219,76,34,255],unlisted:false,outside:false,hostFile:false});
     assert.equal(outsideRequests,0);
     assert.match(report.browser,/Chrome\//);
@@ -73,6 +84,10 @@ test('checks browser overlays without expanding the original commit allowlist',(
   overlay.sample[0].name='changed';
   assert.equal(parsed.steps[0].name,'county-view');
   const settings={chrome:'fixture',repo:'fixture',output:'fixture',profile};
+  assert.throws(()=>createStaticBrowserVerifier(settings).resolvePolicy('new-task'),/Missing registered/);
+  assert.equal(createStaticBrowserVerifier({...settings,shared:true}).resolvePolicy('new-task'),'@shared');
+  assert.throws(()=>createStaticBrowserVerifier({...settings,shared:true,evidenceProfile:overlay}),/共享/);
+  assert.throws(()=>createStaticBrowserVerifier({...settings,shared:true,profile:{...profile,other:{...profile.sample,query:'?b'}}}),/共享/);
   assert.equal(createStaticBrowserVerifier(settings).fingerprint,
     createStaticBrowserVerifier({...settings,evidenceProfile:overlay}).fingerprint);
 });
@@ -121,6 +136,10 @@ window.SampleAudit={report:()=>({camera:[1,2,3],tiles:joined
     await writeFile(join(repo,'viewer.js'),'throw Error("dirty checkout must not be read");');
     const {chromium}=createRequire(import.meta.url)(playwright);
     const options={chromium,chrome:browserPath,repo,output,profile};
+    const sharedVerifier=createStaticBrowserVerifier({...options,shared:true});
+    const smoke=await sharedVerifier.verify({runId,attemptId:actorId,taskId:'new-task',revision,designRev:1,planRev:2},randomUUID());
+    assert.equal(smoke.receipt.taskId,'new-task');
+    assert.equal(smoke.receipt.revision,revision);
     const verifier=createStaticBrowserVerifier({...options,evidenceProfile:overlay});
     assert.equal(verifier.fingerprint,createStaticBrowserVerifier(options).fingerprint);
     const browser=await verifier.verify({runId,attemptId:actorId,taskId:'sample',revision,designRev:1,planRev:2},evidenceId);
@@ -171,4 +190,15 @@ window.SampleAudit={report:()=>({camera:[1,2,3],tiles:joined
   } finally {
     await rm(parent,{recursive:true,force:true});
   }
+});
+
+import {randomUUID} from 'node:crypto';
+
+test('registered view recipes accept only known query keys and zero argument export names',async()=>{
+ const {validateProbe}=await import('../src/static-browser.mjs');
+ const recipe={variants:[{}, {view:'B'}],read:['__data'],call:'__export',compare:true};
+ assert.deepEqual(validateProbe(recipe,{view:'A'}),['?view=A','?view=B']);
+ for(const change of [{call:'eval'},{call:'__proto__'},{read:['document.cookie']},{script:'x'},{variants:[{url:'x'}]},{variants:[{},{}]}]){
+   assert.throws(()=>validateProbe({...recipe,...change},{view:'A'}));
+ }
 });

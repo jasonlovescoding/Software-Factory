@@ -405,8 +405,8 @@ test('a task requiring help shares one blocked status, inbox issue and Designer 
     assert.equal(issue.taskId,'upstream');
     assert.equal(taskDisplayState(tasks[0],tasks,run),'blocked');
     assert.equal(taskDisplayState(tasks[1],tasks,run),'pending');
-    await ctl.flushDesignerWake(send,'http://127.0.0.1:4286/');
-    await ctl.flushDesignerWake(send,'http://127.0.0.1:4286/');
+    await ctl.flushDesignerWake(send,'http://127.0.0.1:4193/');
+    await ctl.flushDesignerWake(send,'http://127.0.0.1:4193/');
     assert.deepEqual(sent.map(item=>item.key),[issue.id]);
     assert.equal(ctl.get(id).designerInboxReceipts[0].key,issue.id);
   } finally {ctl.close();}
@@ -736,4 +736,37 @@ for (const [label,verdict] of [
    assert.deepEqual(roles,['planner','actor','critic','critic']);
    assert.equal(ctl.get(id).state,'audit');
  }finally{ctl.close()}
+});
+
+for(const preflight of [true,false]) test('verified supplement preserves original task and receipts '+preflight,async()=>{
+  const {createHash}=await import('node:crypto');
+  const seen=[];
+  const runner=Object.assign(async(phase,c)=>{
+    seen.push(phase);
+    if(phase==='planner')return {plan:'Collect SC-1',tasks:[{id:'inspect',title:'Inspect',instruction:'Check',criteria:'Verify',covers:['SC-1'],proof:'license report',method:preflight?'evidence':'design',missingInputs:preflight?['license']:[]}]};
+    if(!c.designerEvidence)return phase==='actor'?{report:'Incomplete'}:{accepted:null,failure:{kind:'verification_unavailable',criterion:'license'},reason:'No license'};
+    assert.equal(c.designerEvidence[0].text,'license text');
+    return phase==='actor'?{report:'Updated'}:{accepted:true,reason:'Verified'};
+  },{available:()=>true,requireEvidenceDeclaration:true});
+  const ctl=openController(':memory:',runner);
+  try{
+    const {id}=ctl.submit({title:'Evidence',design:design+'\n- SC-1 Verify license',mode:'live'});
+    await ctl.drain();
+    const run=ctl.get(id),task=run.plans[0].tasks[0];
+    assert.equal(run.interventions[0].kind,'verification');
+    assert.equal(seen.length,preflight?1:3);
+    const key={id,planRev:1,taskId:task.id,attemptId:task.evidenceBlock?.id??task.attempts.at(-1).id};
+    const item={name:'license',source:'document 1',text:'license text'};
+    assert.throws(()=>ctl.retryTask({...key,supplement:[item]}),/摘要/);
+    item.sha256=createHash('sha256').update(item.text).digest('hex');
+    ctl.retryTask({...key,supplement:[item]});
+    assert.throws(()=>ctl.retryTask({...key,supplement:[item]}));
+    await ctl.drain();
+    const after=ctl.get(id);
+    assert.equal(after.state,'audit',after.notice);
+    assert.equal(after.plans.length,1);
+    assert.equal(after.plans[0].tasks[0].redoes,0);
+    assert.equal(after.plans[0].tasks[0].attempts.length,preflight?2:4);
+    assert.deepEqual(seen.slice(-2),['actor','critic']);
+  }finally{ctl.close();}
 });

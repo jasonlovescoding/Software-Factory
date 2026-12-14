@@ -3,7 +3,7 @@ import {escalate} from './primitives.mjs';
 import {pendingAutomaticPatch,taskDeliveries} from './task-artifacts.mjs';
 
 // Rebuild only from recorded artifacts and receipts. No delivery, model call or operator action here.
-export const interventionVersion=4;
+export const interventionVersion=5;
 
 const interventionRecommendations = {
   design: '请阅读关联复盘及当前计划。如果设计目标不变，请提交计划裁决；如果需要改变目标或验收标准，请先与我确认设计变更。',
@@ -75,7 +75,8 @@ export function reconcileInterventions(run) {
       openedAt:previous.find(item=>item.id===id)?.openedAt ?? attempt?.finishedAt ?? run.events.at(-1)?.at});
   }
   if(!run.archivedAt) {
-    if(run.steering?.status==='design') add('design',tasks.find(task=>task.id===run.steering.taskId),
+    if(run.featureBlock) add('capacity',null,run.featureBlock.reason,'请主创核对整个功能的累计用量并调整限制。',run.featureBlock.id);
+    else if(run.steering?.status==='design') add('design',tasks.find(task=>task.id===run.steering.taskId),
       run.notice || run.steering.note,'确认设计意图，给 Planner 明确裁决。',run.steering.id);
     else if(run.state==='waiting' && !run.handoff) {
       // Compatibility for old snapshots. New pauses always carry a typed block.
@@ -108,6 +109,10 @@ export function reconcileInterventions(run) {
     if(run.state==='closing' && run.closeout?.failure) add('closeout',undefined,run.closeout.failure.reason,'检查归档或回收失败，恢复后继续收尾。',target?.revision,'收尾受阻');
     if(run.state==='executing') for(const task of tasks.filter(item=>['transport_wait','build_wait'].includes(item.state))) {
       const last=task.attempts.at(-1);
+      if(task.evidenceBlock) {
+        add('verification',task,task.evidenceBlock.message,'请 Designer 提交缺失资料原文及出处，再派出 Actor。',task.evidenceBlock.id);
+        continue;
+      }
       if(last?.diagnostic?.code==='verification-unavailable') {
         add('verification',task,last.reason,'补齐外部核验条件后，对原交付重新评审。');
         continue;
@@ -123,8 +128,10 @@ export function reconcileInterventions(run) {
     const receipts=run.designerInboxReceipts ?? [];
     const handoff=receipts.find(item=>item.key===issue.id);
     const response=receipts.findLast(item=>item.response && item.interventionId===issue.id);
-    issue.progress=response ? (response.state==='delivered' ? 'responded' : 'responding') :
-      handoff?.advice ? 'analyzed' : handoff?.state==='delivered' ? 'delivered' : handoff ? 'sending' : 'open';
+    const decision=run.standingDecisions?.findLast(d=>d.state==='applied'&&d.action==='disposition'&&d.interventionId===issue.id);
+    const fixed=decision&&run.maintenanceFixes?.some(f=>f.reportId===decision.requestId);
+    issue.progress=fixed?'recheck':decision?.outcome==='report_defect'?'maintenance':decision?.outcome==='escalate'?'owner':response ? (response.state==='delivered' ? 'responded' : 'responding') :
+      handoff?.advice ? 'analyzed' : handoff?.transport==='hosted-session' && handoff.state==='delivered' && handoff.turnStatus==='completed' ? 'replied' : handoff?.state==='delivered' ? 'delivered' : handoff ? 'sending' : 'open';
     issue.recommendedMessage=interventionRecommendation(issue,issue.kind==='pause' ? run.humanBlock?.code :
       tasks.find(task=>task.id===issue.taskId)?.attempts.at(-1)?.diagnostic?.code);
   }

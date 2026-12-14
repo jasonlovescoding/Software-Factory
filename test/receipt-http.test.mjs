@@ -159,7 +159,7 @@ test('GLM streaming records reasoning first frame and later body, and requires D
   const runner=createRunners({glmFlash:{stream:true},fetcher:async(_url,request)=>{
     assert.equal(JSON.parse(request.body).stream,true);
     const response=event({choices:[{index:0,delta:{reasoning_content:'internal only'}}]}) +
-      event({choices:[{index:0,delta:{content:mode==='bad-json'?'{"report":':'{"report":"洛阳"}'}}]}) +
+      event({choices:[{index:0,delta:{content:mode==='bad-json'?'{"report":':'{"report":"示例"}'}}]}) +
       event({choices:[{index:0,delta:{},finish_reason:'stop'}]}) +
       event({choices:[],usage:{total_tokens:25}}) +
       (mode==='cut'?'':'data: [DONE]\r\n\r\n');
@@ -171,7 +171,7 @@ test('GLM streaming records reasoning first frame and later body, and requires D
   }});
   runner.configure('siliconflow',{key:'fixture'});
   const answer=await runner.run('actor',{},'siliconflow');
-  assert.equal(answer.report,'洛阳');
+  assert.equal(answer.report,'示例');
   assert.equal(answer.usage.total_tokens,25);
   assert.ok(answer.request.firstContentMs>=answer.request.firstFrameMs);
   assert.doesNotMatch(JSON.stringify(answer),/internal only/);

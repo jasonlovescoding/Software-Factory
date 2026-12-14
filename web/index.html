@@ -37,11 +37,13 @@
   <section id="servicesPane" hidden>
     <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。保存时，全局默认模型和最高允许档位按原档位编号对应到新梯度。</p></div><div class="ticket-moves"><button type="button" id="addLadderTicket" aria-expanded="false" aria-controls="ladderPool">新增模型</button><button type="button" id="probeAll">检查连接</button><button type="button" id="discardLadder" disabled>撤销修改</button><button type="button" class="primary" id="saveLadder" disabled>保存梯度</button></div></div>
     <div id="ladderPool" hidden></div>
+    <div id="visualRoute"></div>
     <div id="ladder" aria-label="模型梯度"></div>
     <p id="ladderStatus" class="message" role="status"></p>
     <h3>连接配置</h3><div id="providers"></div>
   </section>
 </dialog>
+<dialog id="rename-instance"><form><h2>工厂实例改名</h2><label>实例名称<input id="instance-title" autocomplete="off"></label><p class="muted">清空后跟随主 Designer 会话名称。不会更改会话或任务。</p><output></output><footer><button type="button" data-close="rename-instance">取消</button><button class="primary" type="submit">保存</button></footer></form></dialog>
 <dialog id="detail"><div class="dialog-close"><button data-close="detail">关闭</button></div><div id="taskDetail"></div></dialog>
 </body>
 </html>

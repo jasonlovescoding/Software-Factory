@@ -22,7 +22,7 @@ export function startEventService({subscribe,run,nextDeadline=()=>Infinity,onErr
         if(dirty) request();
         else {
           const delay=nextDeadline()-Date.now();
-          if(Number.isFinite(delay)) deadline=setTimeout(request,Math.max(0,delay)).unref();
+          if(Number.isFinite(delay)) deadline=setTimeout(request,Math.min(0x7fffffff,Math.max(0,delay))).unref();
         }
       }
     }

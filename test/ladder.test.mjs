@@ -324,7 +324,7 @@ test('accepts a node redo limit above three for both live and fixed runs',()=>{
 
 test('Designer names are resolved by stable session ID and refresh across design revisions',()=>{
   const id='00000000-0000-7000-8000-000000000101';
-  const other='11a26943-ec4c-76d2-9843-464a162881b0';
+  const other='10000000-0000-7000-8000-000000000001';
   const titles=new Map([[id,'First title'],[other,'Other thread']]);
   const ctl=openController(':memory:',()=>{}, {designerTitles:titles});
   try {
@@ -340,4 +340,17 @@ test('Designer names are resolved by stable session ID and refresh across design
     assert.equal(ctl.get(second.id).designerName,'Latest title');
     assert.equal(ctl.get(second.id).title,'Updated design title');
   } finally {ctl.close();}
+});
+
+test('visual choices use explicit image inputs and preserve Codex effort',()=>{
+ const ctl=openController(':memory:',Object.assign(async()=>({}),{available:()=>true}));
+ try{
+  ctl.updateModelCatalog('codex',[{model:'gpt-test',efforts:['low','high'],imageInput:true},{model:'unknown'}]);
+  const choices=ctl.visualOptions().filter(x=>x.provider==='codex');
+  assert.deepEqual(choices.map(x=>x.value),['codex:gpt-test:low','codex:gpt-test:high']);
+  ctl.configureDispatch({visionModel:choices[0].value});
+  assert.equal(ctl.settings().visionModel,'codex:gpt-test:low');
+  ctl.updateModelCatalog('codex',[{model:'gpt-test',efforts:['low'],imageInput:false}]);
+  assert.ok(!ctl.visualOptions().some(x=>x.provider==='codex'));
+ }finally{ctl.close()}
 });

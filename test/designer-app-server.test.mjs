@@ -80,3 +80,24 @@ test('writer ownership, other bound threads and unsuccessful turns fail closed',
   await assert.rejects(interrupted.create()(payload),/interrupted/);
   assert.equal(interrupted.calls.filter(method=>method==='turn/start').length,1);
 });
+
+test('desktop relay requires a matching completed Designer reply and never opens another writer',async()=>{
+  const {createHash}=await import('node:crypto');
+  const host=fixture({locked:true});
+  const relayDigest=createHash('sha256').update(turnId).digest('hex');
+  const check=()=>host.create().reconcile({...payload,relayDigest});
+  const text='[factory-received:'+turnId+']';
+  const item={type:'userMessage',text};
+  const turn={id:turnId,status:'completed',items:[item]};
+  host.history.push(turn);
+  assert.equal(await check(),undefined);
+  Object.assign(item,{type:'agentMessage',phase:'commentary'});
+  assert.equal(await check(),undefined);
+  item.phase='final_answer';turn.status='inProgress';
+  assert.equal(await check(),undefined);
+  turn.status='completed';item.text='[factory-received:'+threadId+']';
+  assert.equal(await check(),undefined);
+  item.text=text;
+  assert.equal((await check()).turnId,turnId);
+  assert.ok(!host.calls.includes('thread/resume'));
+});

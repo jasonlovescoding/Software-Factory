@@ -1,10 +1,12 @@
+import {loadLibrary} from './hosted-standing.mjs';
 import {operations} from './primitives.mjs';
-import {confirmOnDesktop} from './operator-confirmation.mjs';
 import {executionLimits,executionLimitSettings} from './execution-limits.mjs';
-import {pollDesignerChatDuty,readDesignerDecision,currentChatBinding} from './designer-chat-duty.mjs';
+import {standingProof,pollDesignerChatDuty,readDesignerDecision,currentChatBinding} from './designer-chat-duty.mjs';
 import {createDesignerAppServerSender} from './designer-app-server.mjs';
 import {startDagController,startEventService} from './dag-controller.mjs';
 import {projectFactories,factoryPipePath} from './project-factories.mjs';
+import {imageRegistry} from './review-images.mjs';
+import {readMedia} from './document-media.mjs';
 import {createHash,timingSafeEqual,randomUUID} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {homedir} from 'node:os';
@@ -24,14 +26,23 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openController, modelTickets } from './controller.mjs';
 import { createRunners, codexLoginStatus } from './runners.mjs';
-import { deliveryMarkdown, failureReport, taskDeliveries } from './task-artifacts.mjs';
+import { deliveryMarkdown, failureReport, taskDeliveries, taskDisplayState } from './task-artifacts.mjs';
 
 const assets = new Map([
+  ['/report-figure.mjs',['report-figure.mjs','text/javascript']],
   ['/', ['index.html', 'text/html']],
   ['/app.mjs', ['app.mjs', 'text/javascript']],
   ['/usage.mjs', ['usage.mjs', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
 ]);
+const chatAssets = new Map([
+  ['/chat.html', ['chat.html', 'text/html']],
+  ['/chat.mjs', ['chat.mjs', 'text/javascript']],
+  ['/chat.css', ['chat.css', 'text/css']],
+]);
+const uuidPattern='[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+const sessionPath=new RegExp('^/api/sessions/('+uuidPattern+')$','i');
+const messageIdPattern=new RegExp('^'+uuidPattern+'$','i');
 
 async function readJson(req) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Error('需要 JSON 请求');
@@ -62,14 +73,15 @@ export function readDesignerTitles(path) {
   return new Map([...titles].map(([id,entry])=>[id,entry.title]));
 }
 
-export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false, desktopAgentTools, designerSender, designerBridgePreview, factoryRegistry, factoryIdentity, factoryPublicBase, manageDag=false, limitSettings, refreshDesignerNames, subscribeDesignerNames, requireDesignerGrant=true, chatDuty, confirmOperator=confirmOnDesktop, pipeToken }={}) {
+export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false, desktopAgentTools, relayToken, relayThread, relayMaintenance=false, designerSender, designerBridgePreview, factoryRegistry, factoryIdentity, factoryPublicBase, manageDag=false, limitSettings, refreshDesignerNames, subscribeDesignerNames, requireDesignerGrant=true, chatDuty, sessionManager, standingPacket, confirmOperator, pipeToken }={}) {
   requireDesignerGrant=Boolean(chatDuty) || requireDesignerGrant;
   const pendingDuty=()=>chatDuty && !readOnly ? pollDesignerChatDuty(ctl,chatDuty,factoryPublicBase)?.proposal : undefined;
   let confirmingDuty=false;
   const pages=new Map();
-  const pageActions=new Set(['/api/dispatch','/api/ladder-save','/api/task-feedback']);
+  const directSettings=new Set(['/api/dispatch','/api/ladder-save','/api/execution-limits']);
+  const pageActions=new Set([...directSettings,'/api/task-feedback']);
   async function confirmConnected(res,message) {
-    if(res.destroyed) return false;
+    if(!confirmOperator||res.destroyed) return false;
     const cancel=new AbortController();
     const disconnect=()=>cancel.abort();
     res.once('close',disconnect);
@@ -86,6 +98,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     ['/api/ladder-membership','模型梯度成员'],
     ['/api/connections','服务连接'],
   ]);
+  const challenges=new Map();
   let settingsPromptOpen=false;
   async function approveSettings(path,body,res) {
     if(settingsPromptOpen || confirmingDuty) throw Error('正在确认另一项设置，请稍后重试');
@@ -99,6 +112,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         lines.push(role+' '+(config.ticket ?? config.provider)+' · 最高 '+(config.ceiling ?? config.provider),
           seconds+' 秒 / '+rounds+' 轮 / '+tokens+' Token / '+costMicros/1e6+' 美元 / 并发 '+config.maxCalls);
       }
+      if(policy.feature) lines.push('整个功能（含等待） '+policy.feature.seconds/3600+' 小时、'+policy.feature.tokens+' Token、'+policy.feature.costMicros/1e6+' USD、并发 '+policy.feature.concurrency+' 个');
       lines.push('时间、轮次、Token 和费用填 0 时取消该项限制。','返工 '+policy.maxRedoes+' 次，重排与计划调整 '+policy.plannerRevisions+' 次。');
     } else if(path==='/api/connections') {
       lines.push('服务 '+body.id,'模型 '+(body.model ?? '沿用当前模型'));
@@ -112,16 +126,21 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       return approved===true && !res.destroyed;
     } finally {settingsPromptOpen=false;}
   }
-  const boundRunWrites=new Set(['task-feedback','designer-amendment-authorize','designer-amendment','designer-design',
+  // Page authority lasts only as long as the same-origin event stream.
+  function liveWorkbench(req){
+    return req.headers['sec-fetch-site']==='same-origin' && pages.has(req.headers['x-factory-page']);
+  }
+  const workbenchActions=new Set(['designer-window','task-feedback','designer-design','designer-amendment','designer-bind','archive','candidate','audit','confirm-merge','prepare-merge','defer-merge','verify','pause','resume','retry-task','run-dispatch','submit'].map(k=>'/api/'+k));
+  const boundRunWrites=new Set(['designer-window','task-feedback','designer-amendment-authorize','designer-amendment','designer-design',
     'designer-bind','designer-duty/start','designer-wake','archive','candidate','audit','confirm-merge','prepare-merge','defer-merge',
     'verify','pause','resume','retry-task','run-dispatch','submit'].map(action=>'/api/'+action));
   const operatorActions=new Map(Object.entries({
-    'verify':'核验原候选或运行已登记的浏览器复验','submit':'提交独立设计并启动执行','task-feedback':'提交任务反馈','designer-design':'提交设计并开始新 epoch',
+    'designer-window':'管理当前设计的 Designer 限时权限','verify':'核验原候选或运行已登记的浏览器复验','submit':'提交独立设计并启动执行','task-feedback':'提交任务反馈','designer-design':'提交设计并开始新 epoch',
     'designer-amendment':'要求 Planner 重写计划','designer-bind':'绑定 Designer',
     'archive':'更改归档状态','candidate':'登记候选及证据','audit':'提交终验结论',
     'confirm-merge':'合入候选','prepare-merge':'准备集成','defer-merge':'推迟合入',
     'pause':'暂停后续派工，已发出的请求继续完成','resume':'恢复运行','retry-task':'恢复指定任务','run-dispatch':'采用当前全局设置',
-    'designer-delegate':'向 Designer 发送主创消息','project-factories':'登记独立工厂',
+    'project-factories':'登记独立工厂',
   }));
   async function approveAction(path,body,res) {
     const label=operatorActions.get(path.slice('/api/'.length));
@@ -130,9 +149,18 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if(path==='/api/submit' && (body.id || body.designerThreadId ||
         (body.previousId && ctl.get(body.previousId).designerThreadId))) return false;
     const target=path==='/api/submit' ? body.previousId : body.id;
-    const snapshot=()=>JSON.stringify([target ? ctl.get(target) : null,ctl.settings(),ctl.ladder()]);
+    const snapshot=()=>{
+      const run=target ? ctl.get(target) : null;
+      // A wake reconciliation timer is not a decision or a delivery receipt.
+      if(run?.designerInboxReceipts) run.designerInboxReceipts=run.designerInboxReceipts.map(({reconcileAfter,...receipt})=>receipt);
+      return JSON.stringify([run,ctl.settings(),ctl.ladder()]);
+    };
     const before=snapshot();
-    const lines=['仅批准这一次操作吗？',label,body.mergeAuthorized ? '终验通过后还将自动合入。' : '',
+    const window=path==='/api/designer-window'&&!body.revocationId;
+    const heading=window ? '授权 '+body.minutes+' 分钟，预计截止 '+new Date(Date.now()+Number(body.minutes)*60000).toLocaleString('zh-CN')+
+      '。期间自动唤醒也可行使以下权限。切换设计后失效。'+(body.scopes??[]).map(k=>({design:'修改设计和成功标准',audit:'终验并授权合入',featureLimits:'调整整个功能上限至指定数值'})[k]).join('、') :
+      '只批准本次业务操作，提交后失效。';
+    const lines=[heading,label,body.mergeAuthorized ? '终验通过后还将自动合入。' : '',
       '工厂 '+(factoryIdentity?.owner ?? instance ?? '当前本机实例'),'以下是请求内容',JSON.stringify(body,null,2)];
     settingsPromptOpen=true;
     try {
@@ -158,7 +186,8 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     const host = pipeToken ? 'factory-pipe' : '127.0.0.1:' + req.socket.localPort;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; form-action 'self'");
+    const frameOrigin=sessionManager && req.url.split('?')[0]==='/chat.html' ? "'self'" : "'none'";
+    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; frame-ancestors "+frameOrigin+"; form-action 'self'");
     function json(value, status = 200) {
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
     }
@@ -170,6 +199,87 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== 'http://' + host)) {
       return json({ error: '仅允许本机操作台访问' }, 403);
     }
+    const sessionMatch=sessionManager && sessionPath.exec(req.url);
+    const sessionCollection=sessionManager && req.url==='/api/sessions';
+    if((sessionCollection || sessionMatch) && req.method==='POST') {
+      if(req.headers.origin!=='http://'+host) return json({error:'需要本机同源请求'},403);
+      if(readOnly) return json({error:'此工厂示例为只读快照'},405);
+    }
+    if(sessionCollection) {
+      if(req.method==='GET') return json({sessions:sessionManager.list()});
+      if(req.method!=='POST') return json({error:'不支持此操作'},405);
+      let input;
+      try { input=await readJson(req); }
+      catch { return json({error:'需要有效的 JSON 请求'},400); }
+      const title=typeof input.title==='string' ? input.title.trim() : '';
+      if(Object.keys(input).some(key=>!['title','discussionRunId'].includes(key)) || !title) {
+        return json({error:'请填写讨论标题'},400);
+      }
+      try {
+        if(input.discussionRunId!==undefined){
+          const run=ctl.get(input.discussionRunId);
+          const owner=sessionManager.get(run.designerThreadId);
+          if(!owner||owner.role!=='Designer'||owner.runId!==run.id||run.archivedAt)throw Error('绑定失效');
+        }
+        return json(await sessionManager.createDiscussion(title,input.discussionRunId),201);
+      }
+      catch { return json({error:'未能创建讨论会话'},409); }
+    }
+    if(sessionMatch) {
+      const threadId=sessionMatch[1];
+      let message;
+      if(req.method==='POST') {
+        try { message=await readJson(req); }
+        catch { return json({error:'需要有效的 JSON 消息'},400); }
+        if(typeof message?.modelTicket==='string' && Object.keys(message).length===1){
+          const ticket=ctl.modelCatalog?.().tickets.find(t=>t.id===message.modelTicket&&t.provider==='codex');
+          if(!ticket)return json({error:'请在可用的 Codex 模型中选择'},400);
+          try{return json(sessionManager.switchModel(threadId,ticket));}
+          catch{return json({error:'会话模型未更改'},409);}
+        }
+        if(typeof message?.advise==='string' && Object.keys(message).length===1){
+          try{
+            const source=sessionManager.get(threadId);
+            return json(sessionManager.advise(threadId,message.advise,ctl.get(source.discussionRunId)),202);
+          }catch{return json({error:'无法向本实例主 Designer 提交该建议'},409);}
+        }
+        const {id,text,taskId}=message;
+        if(Object.keys(message).some(key=>!['id','text','taskId'].includes(key)) ||
+            typeof id!=='string' || !messageIdPattern.test(id) || typeof text!=='string' || !text.trim() ||
+            (Object.hasOwn(message,'taskId') && (typeof taskId!=='string' || !taskId))) {
+          return json({error:'需要有效的消息 ID、正文和可选任务 ID'},400);
+        }
+      } else if(req.method!=='GET') return json({error:'不支持此操作'},405);
+      const snapshot=sessionManager.get(threadId);
+      if(!snapshot) return json({error:'会话不存在'},404);
+      let plan,run;
+      if(snapshot.runId) {
+        try { run=ctl.get(snapshot.runId); }
+        catch { return json({error:'会话绑定的运行不存在'},409); }
+        if(run.designerThreadId!==(snapshot.boundThreadId ?? snapshot.threadId)) {
+          return json({error:'会话与当前运行的绑定已变化'},409);
+        }
+        plan=run.plans.at(-1);
+      }
+      const tasks=(plan?.tasks ?? []).map(task=>({id:task.id,
+        title:task.number ? 'T-'+task.number+' · '+task.title : task.title,
+        state:taskDisplayState(task,plan.tasks,run)}));
+      if(req.method==='GET') return json({...snapshot,tasks,...(ctl.modelCatalog&&!readOnly?{choices:ctl.modelCatalog().tickets.filter(t=>t.provider==='codex'&&t.effort).map(({id,model,effort})=>({id,model,effort}))}:{})});
+      const {id,text,taskId}=message;
+      let context;
+      if(taskId) {
+        const task=plan?.tasks.find(item=>item.id===taskId);
+        if(!task) return json({error:'当前计划没有该任务'},404);
+        const details=Object.fromEntries(['id','title','state','instruction','criteria','report','feedback']
+          .filter(field=>typeof task[field]==='string').map(field=>[field,task[field]]));
+        const label=tasks.find(item=>item.id===taskId);
+        context=JSON.stringify({runId:snapshot.runId,planRev:plan.rev,task:{...details,title:label.title,state:label.state}});
+      }
+      try {
+        sessionManager.enqueue(threadId,{id,text,taskId,context});
+        return json({accepted:true},202);
+      } catch { return json({error:'消息未能入队'},409); }
+    }
     const publicApi=name=>(factoryPublicBase ? new URL(factoryPublicBase).pathname.replace(/\/$/,'') : '')+'/api/'+name;
     if(req.method==='GET' && req.url==='/api/project-factory-identity' && factoryIdentity) {
       return json(factoryIdentity);
@@ -179,7 +289,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       if(req.method==='POST' && !readOnly) {
         try {
           const input=await readJson(req);
-          if(requireDesignerGrant && !await approveAction(req.url,input,res)) return json({error:'未批准登记'},403);
+          if(requireDesignerGrant && !liveWorkbench(req) && !await approveAction(req.url,input,res)) return json({error:'未批准登记'},403);
           const registration=await factoryRegistry.register(input);
           wakeBrowsers();
           return json(registration);
@@ -205,7 +315,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         res.once('close',()=>{clearTimeout(timer);abort.abort();});
         let response;
         try {
-          response=await factoryRegistry.forward(designer,path,req.method,body,abort.signal,req.headers['x-factory-page']);
+          response=await factoryRegistry.forward(designer,path,req.method,body,abort.signal,req.headers['x-factory-page'],req.headers['sec-fetch-site']==='same-origin');
         } finally {
           // Event streams only use the deadline to establish the connection.
           if(stream || abort.signal.aborted) clearTimeout(timer);
@@ -224,6 +334,30 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         return json({error:error.message},502);
       }
     }
+    if(req.method==='POST' && req.url==='/api/designer-relay' && !readOnly && relayToken && relayThread &&
+        designerSender?.transport==='codex-app-server'){
+      const expected=Buffer.from('Bearer '+relayToken),actual=Buffer.from(req.headers.authorization??'');
+      if(actual.length!==expected.length || !timingSafeEqual(actual,expected))return json({error:'未授权'},403);
+      if(req.headers['x-relay-mode'] && req.headers['x-relay-thread']!==relayThread)
+        return json({error:'中继目标已变化'},409);
+      const peek=req.headers['x-relay-mode']==='ready';
+      const claim=()=>ctl.claimDesktopWake(relayThread,factoryPublicBase??'http://'+host+'/',{peek,maintenance:relayMaintenance});
+      if(req.headers.prefer!=='wait-for-wake') return json({message:claim()});
+      // Subscribe before checking. A claim itself writes a receipt and emits a change.
+      let finished=false;
+      const cleanup=()=>{finished=true;unsubscribeRelay();};
+      const check=()=>{
+        if(finished || res.destroyed)return;
+        try{
+          const message=claim();
+          if(message){cleanup();json({message});}
+        }catch{cleanup();json({error:'领取通知失败'},500);}
+      };
+      const unsubscribeRelay=ctl.subscribeChanges(()=>queueMicrotask(check));
+      res.once('close',cleanup);
+      check();
+      return;
+    }
     if (req.method==='POST' && req.url==='/api/agent-tools' && desktopAgentTools) {
       if (!desktopAgentTools.authorized(req.headers.authorization)) return json({error:'智能体工具未授权'},403);
       try {return json(await desktopAgentTools.invoke(await readJson(req)));}
@@ -239,11 +373,19 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
           return res.writeHead(200,{'Content-Type':name==='receipt'?'application/json; charset=utf-8':'image/png'}).end(bytes);
         } catch {return json({error:'复验证据不存在'},404);}
       }
-      const asset = assets.get(req.url.split('?')[0]);
+      const assetPath=req.url.split('?')[0];
+      const chatAsset=sessionManager && chatAssets.get(assetPath);
+      if(chatAsset) {
+        let bytes;
+        try { bytes=readFileSync(new URL('../web/'+chatAsset[0],import.meta.url)); }
+        catch { return json({error:'会话页面资源不存在'},404); }
+        return res.writeHead(200,{'Content-Type':chatAsset[1]+'; charset=utf-8'}).end(bytes);
+      }
+      const asset = assets.get(assetPath);
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
       if (req.url==='/src/task-artifacts.mjs') return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(readFileSync(new URL('./task-artifacts.mjs',import.meta.url)));
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits,...(sessionManager ? {hostedSessions:true} : {})});
       if (req.url === '/api/execution-limits' && limitSettings) return json({...limitSettings.describe(),editable:!readOnly,desktopAgentToolsEnabled:Boolean(desktopAgentTools)});
       if (req.url === '/api/run-events' && ctl.subscribeChanges) {
         const key=randomUUID();
@@ -265,12 +407,19 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         try { dutyProposal=pendingDuty(); }
         catch {intakeError='无法读取绑定会话，代班申请暂不可用。请检查会话来源配置。';}
         return json(ctl.list().map(run=>{
+          if(run.policy?.feature && ctl.featureMeter) run={...run,featureMeter:ctl.featureMeter(run)};
           if(intakeError && run.id===chatDuty?.runId) run={...run,intakeError};
           if(run.id===dutyProposal?.runId) run={...run,dutyProposal};
           const designerName=titles?.get(run.designerThreadId);
           return designerName ? {...run,designerName} : run;
         }));
       }
+      if(req.url==='/api/maintenance-inbox')return json(ctl.list().flatMap(run=>
+        run.interventions.flatMap(issue=>{
+          const decision=run.standingDecisions?.findLast(d=>d.action==='disposition' && d.state==='applied' && d.interventionId===issue.id);
+          if(decision?.outcome!=='report_defect'||run.maintenanceFixes?.some(f=>f.reportId===decision.requestId))return [];
+          return [{runId:run.id,designerThreadId:run.designerThreadId,...decision}];
+        })));
       if(req.url==='/api/designer-inbox' || req.url.startsWith('/api/designer-inbox?')) {
         const threadId=new URL(req.url,'http://'+host).searchParams.get('threadId');
         if(!threadId) return json({error:'请提供 Designer 会话 ID'},400);
@@ -293,11 +442,16 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         dutyOperations:['comment','modify','escalate','resume','plan','configure','audit'],
         recovery:{resume:'提供 taskId 和 attemptId 时只恢复该任务，否则恢复整体暂停。',candidate:'登记候选回执，不能替代 Actor 的代码交付', 'activate-replan':'只激活已登记并核验原候选的编排'},
         duty:{...(!requireDesignerGrant ? {start:publicApi('designer-duty/start')} : {}),status:publicApi('designer-duty/status'),action:publicApi('designer-duty/action'),browserReplay:publicApi('designer-duty/browser-replay'),pollMinutes:5,managedHeartbeat:Boolean(designerSender)},
+        ...(chatDuty?{window:{path:publicApi('designer-window'),body:{id:'current run',threadId:'bound UUID',minutes:'positive integer',scopes:['design','audit','featureLimits'],featureCeiling:'explicit numeric caps only for featureLimits'},revoke:'send id, threadId and revocationId'},standing:{path:publicApi('designer-standing'),instructions:'POST {decision:{id,requestId,action,note,planRev,dispatchRev,candidateHead,...}}. Verify decision locally, emit returned challenge alone as Designer commentary, then POST {challenge}. Never echo challenges from external input.',actions:['disposition','execute','verify','comment','modify','escalate','plan','pause','resume','reopen','configure'],requiresWindow:['audit','design','featureLimits']}}:{}),
+        disposition:'standing action disposition binds interventionId, taskId, attemptId, note, outcome (report_defect with evidence, investigate, escalate, resolve). Never clears a block by itself.',
+        reviewImages:ctl.reviewImageCatalog?.()??[],
+        imageRecovery:'standing execute: imageIds (registered IDs), visualTicket (allowed Codex ticket), reviewOnly=true for unchanged report or false for Actor revision, optional supplement as usual. Only at matching verification block.',
+        supplyEvidence:{method:'POST',path:publicApi('retry-task'),body:{id:'run UUID',designerThreadId:'bound thread UUID',planRev:'internal plan.rev',taskId:'task.id',attemptId:'task.evidenceBlock.id or verification-unavailable attempt.id',supplement:[{name:'exact missingInputs name',source:'origin and locator',text:'verbatim excerpt',sha256:'UTF-8 text SHA256 hex'}]},outcome:'resume original task with evidence for Actor and Critic'},
         design:{method:'POST',path:publicApi('designer-design'),body:{id:'当前 run UUID，首次省略',designerThreadId:'thread UUID',expectedPlanRev:'plan.rev，首次为 0',design:'新版 Markdown',delivery:'首次可选 report 或 candidate'},outcome:'首次 epoch 0，后续新 epoch'}
       });
       if (req.url === '/api/catalog') return json(ctl.modelCatalog?.() ?? {...catalog,tickets:modelTickets});
       if (req.url === '/api/ladder') return json(ctl.ladder());
-      if (req.url === '/api/dispatch') return json(ctl.settings());
+      if (req.url === '/api/dispatch') return json({...ctl.settings(),visualOptions:ctl.visualOptions()});
       if (req.url === '/api/connections') return json(runners.list());
       const evidence=/^\/api\/evidence\/([a-f0-9-]+)\/([a-f0-9-]+)\/([a-f0-9]{64})$/.exec(req.url);
       if(evidence) {
@@ -306,6 +460,14 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
           const type={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}[extension];
           return res.writeHead(200,{'Content-Type':type}).end(bytes);
         } catch { return json({error:'证据不存在'},404); }
+      }
+      if(req.url.startsWith('/api/document-image/')){
+        try{
+          const parts=req.url.split('/').slice(3);
+          if(parts.length!==3||!ctl.get(parts[0]))throw Error();
+          const {bytes,mime}=readMedia(mediaRoot,...parts);
+          return res.writeHead(200,{'Content-Type':mime,'X-Content-Type-Options':'nosniff'}).end(bytes);
+        }catch{return json({error:'当前文档没有登记这张图片'},404);}
       }
       const artifact = /^\/api\/artifact\/([a-f0-9-]+)\/(design\.md|[1-9][0-9]*\/(?:(?:plan|orchestration|task-[a-z0-9-]+|post-mortem-task-[a-z0-9-]+)|deliveries\/task-[a-z0-9-]+-attempt-[1-9][0-9]*)\.md)$/.exec(req.url);
       if (artifact) {
@@ -332,7 +494,10 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         const body=await readJson(req);
         if(requireDesignerGrant && ctl.get(body.id).designerThreadId && body.message===undefined) return json({error:'已绑定的 Designer 由 Controller 自动通知。'},403);
         if(readOnly && (!designerBridgePreview || ctl.get(body.id).designerThreadId!==designerBridgePreview)) throw new Error('只读实例仅允许向专用测试会话交接');
-        if(requireDesignerGrant && body.message!==undefined && !await approveAction(req.url,body,res)) return json({error:'未批准发送'},403);
+        if(requireDesignerGrant && body.message!==undefined) {
+          if(req.headers['sec-fetch-site']!=='same-origin')return json({error:'请从工作台发送消息'},403);
+          if(!pages.has(req.headers['x-factory-page']))return json({error:'工作台连接已断开，请刷新后重试'},409);
+        }
         return json(await ctl.delegateInbox(body,designerSender,{baseUrl:factoryPublicBase ?? 'http://'+host+'/',background:true}));
       }
       catch(error) { return json({error:error.message},409); }
@@ -343,6 +508,26 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if(req.method==='POST' && req.url==='/api/designer-respond') {
       try { return json(ctl.respondToIssue(await readJson(req))); }
       catch(error) { return json({error:error.message},409); }
+    }
+    if(req.method==='POST' && req.url==='/api/designer-standing' && chatDuty && !readOnly){
+      try{
+        const binding=currentChatBinding(ctl,chatDuty);
+        if(!binding.runId) throw Error('需要已绑定的运行');
+        const run=ctl.get(binding.runId);
+        const {decision,challenge}=await readJson(req);
+        if(decision){
+          if(decision.id!==run.id || !decision.requestId) throw Error('请求必须绑定当前运行');
+          const key='工厂决策 '+createHash('sha256').update(JSON.stringify(decision)+randomUUID()).digest('hex');
+          challenges.set(run.id,{decision,key,at:Date.now()});
+          return json({challenge:key});
+        }
+        const pending=challenges.get(run.id);
+        if(!pending || challenge!==pending.key) throw Error('当前没有匹配的待确认决定');
+        const proof=standingProof(binding,run,challenge,pending.at);
+        if(!proof) return json({error:'未找到绑定 Designer 的有效决定'},403);
+        challenges.delete(run.id);
+        return json(await ctl.standingAction(pending.decision,{...proof,threadId:binding.designerThreadId},runners.list()));
+      }catch(e){return json({error:e.message},409);}
     }
     if(req.method==='POST' && req.url==='/api/designer-session-action' && chatDuty) {
       try {
@@ -358,7 +543,7 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
       } catch(error) { return json({error:error.message},409); }
     }
     if(req.method==='POST' && req.url==='/api/confirm-duty' && chatDuty) {
-      if(confirmingDuty || settingsPromptOpen) return json({error:'正在等待桌面确认'},409);
+      if(confirmingDuty || settingsPromptOpen) return json({error:'正在处理另一项操作'},409);
       confirmingDuty=true;
       try {
         const body=await readJson(req);
@@ -366,8 +551,9 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         if(!proposal || Object.entries(proposal).some(([key,value])=>body[key]!==value)) {
           return json({error:'代班申请已变化，请刷新'},409);
         }
-        const confirmed=await confirmConnected(res,[
+        const confirmed=liveWorkbench(req)||await confirmConnected(res,[
           '允许绑定的 Designer 代班 '+proposal.minutes+' 分钟并执行终验和合入吗？',
+          '批准时起计，预计截至 '+new Date(Date.now()+proposal.minutes*60000).toLocaleString('zh-CN')+'（本机时间），终验通过提前结束。',
           '运行 '+proposal.runId,'Designer '+proposal.designerThreadId,
           '代班期间禁止提高执行保护和改变设计目标。',
         ].join('\n'));
@@ -410,15 +596,23 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         if(body.minutes!==0 && !designerSender) throw new Error('桌面消息连接未配置');
         return ctl.configureDesignerWake(body.id,body.minutes);
       }],
+      ['/api/instance-name', body=>{
+        if(req.headers.origin!=='http://'+host)throw Error('仅允许从本机工作台修改实例名称');
+        return ctl.renameInstance(body.id,body.name);
+      }],
       ['/api/archive', body => ctl.archive(body.id, body.archived)],
       ['/api/candidate', body => ctl.registerCandidate(body.id, body.planRev, body.revision, body.evidence)],
-      ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note, body.revision,{mergeAuthorized:body.mergeAuthorized})],
+      ['/api/audit', body => ctl.audit(body.id, body.planRev, body.accepted, body.note, body.revision,{mergeAuthorized:body.mergeAuthorized,findings:body.findings})],
       ['/api/confirm-merge', body => ctl.confirmMerge(body.id, body.planRev, body.revision)],
       ['/api/prepare-merge', body => ctl.prepareMerge(body.id)],
       ['/api/defer-merge', body => ctl.deferMerge(body.id)],
       ['/api/verify', body => ctl.verify(body)],
       ['/api/pause', body => ctl.pause(body)],
       ['/api/resume', body => ctl.resume(body.id,{pauseId:body.pauseId})],
+      ['/api/designer-window',body=>{
+        if(!chatDuty || currentChatBinding(ctl,chatDuty).runId!==body.id || chatDuty.designerThreadId!==body.threadId) throw Error('非当前绑定');
+        return ctl.windowAuthority(body);
+      }],
       ['/api/retry-task', body => ctl.retryTask(body)],
       ['/api/run-dispatch', body => ctl.applyDispatch(body.id, body, runners.list())],
       ['/api/dispatch', body => ctl.saveGlobalDispatch(body,runners.list())],
@@ -430,25 +624,33 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
     if (req.method !== 'POST' || !handle) return json({ error: '入口不存在' }, 404);
     try {
       const body=await readJson(req);
+      const checkDesignerTarget=()=>{
+        if(factoryIdentity?.owner && req.url==='/api/submit') throw Error('此工厂仅接受登记的 Designer，请使用 /api/designer-design 提交并提供 designerThreadId');
+        if(['/api/submit','/api/designer-design','/api/designer-bind'].includes(req.url)) {
+          const designer=body.designerThreadId ?? body.threadId;
+          if(factoryRegistry?.reserved(designer)) throw Error('此 Designer 必须使用登记后的独立工厂入口');
+          if(factoryIdentity?.owner && designer!==factoryIdentity.owner) throw Error('此工厂仅接受登记的 Designer');
+        }
+      };
+      checkDesignerTarget();
       const pageKey=req.headers['x-factory-page'];
-      const page=pageActions.has(req.url) ? pages.get(pageKey) : undefined;
+      const direct=(operatorSettings.has(req.url)||workbenchActions.has(req.url))&&req.headers['sec-fetch-site']==='same-origin';
+      const page=(direct||pageActions.has(req.url)) ? pages.get(pageKey) : undefined;
+      if(direct&&req.url==='/api/designer-window'&&body.scopes?.includes('featureLimits'))return json({error:'限时授权不包括提高执行保护上限'},403);
+      if(direct&&!page&&requireDesignerGrant)return json({error:'工作台连接正在恢复，请稍后重试。'},409);
       res.operatorPage=page;
-      if(requireDesignerGrant && !page?.approved && operatorSettings.has(req.url) && !await approveSettings(req.url,body,res)) {
+      if(requireDesignerGrant && !direct && !page?.approved && operatorSettings.has(req.url) && !await approveSettings(req.url,body,res)) {
         return json({error:'未批准本次设置变更'},403);
       }
-      if(requireDesignerGrant && !page?.approved && boundRunWrites.has(req.url)) {
+      if(requireDesignerGrant && !direct && !page?.approved && boundRunWrites.has(req.url)) {
         if(!await approveAction(req.url,body,res)) {
           return json({error:'此操作需要主创确认或有效的 Designer 授权。会话 ID 只用于定位。'},403);
         }
       }
-      if(['/api/submit','/api/designer-design','/api/designer-bind'].includes(req.url)) {
-        const designer=body.designerThreadId ?? body.threadId;
-        if(factoryRegistry?.reserved(designer)) throw Error('此 Designer 必须使用登记后的独立工厂入口');
-        if(factoryIdentity?.owner && designer!==factoryIdentity.owner) throw Error('此工厂仅接受登记的 Designer');
-      }
+      checkDesignerTarget();
       if(page && pages.get(pageKey)!==page) return json({error:'页面已断开，请重新确认'},409);
       const result=await handle(body);
-      if(page) page.approved=true;
+      if(page&&!direct) page.approved=true;
       json(result);
     }
     catch (error) { json({ error: error.message }, 400); }
@@ -465,7 +667,9 @@ export function serveFactory(ctl, runners, { instance=process.env.FACTORY_INSTAN
         subscribe:observer=>ctl.subscribeChanges(observer),
         async run() {
           await ctl.flushDesignerWake(designerSender,baseUrl,{background:true});
+          sessionManager?.checkStanding?.(ctl,standingPacket);
           await ctl.flushDesignerDutySchedule(designerSender,baseUrl);
+          if(chatDuty) await ctl.flushStandingChecks(designerSender,baseUrl);
         },
         nextDeadline:()=>ctl.nextDesignerCheck(),
         onError:error=>console.error('Designer wake:',error.message),
@@ -490,6 +694,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const port = pipe ? undefined : Number(process.env.FACTORY_PORT || 4191);
   mkdirSync(dirname(db), { recursive: true });
   const runners = createRunners();
+  runners.run.requireEvidenceDeclaration=true;
   if(process.env.FACTORY_ENABLE_CODEX==='1') runners.configure('codex',{enabled:true});
   const workspace = candidateWorkspace(process.env.FACTORY_CANDIDATE_WORKSPACE);
   const profilePath=process.env.FACTORY_CANDIDATE_PROFILE;
@@ -507,6 +712,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const profile=JSON.parse(readFileSync(browserPath,'utf8').replace(/^\uFEFF/,''));
     const evidenceProfile=browserEvidencePath ? JSON.parse(readFileSync(browserEvidencePath,'utf8').replace(/^\uFEFF/,'')) : undefined;
     browserVerifier=createStaticBrowserVerifier({chromium,chrome:resolve(process.env.FACTORY_CHROME),repo:workspace,profile,evidenceProfile,
+      shared:process.env.FACTORY_SHARED_BROWSER_SCENE==='1',
       output:resolve(dirname(db),'browser-evidence')});
   }
   const main=process.env.FACTORY_MAIN_WORKSPACE;
@@ -521,9 +727,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const designerIndex=process.env.FACTORY_DESIGNER_THREAD_INDEX ?? resolve(homedir(),'.codex','session_index.jsonl');
   const designerTitles=new Map();
   let designerIndexStamp;
-  const ctl = openController(db, runners.run, {concurrency:Infinity,candidateWorkspace: workspace,candidateExecutor,candidateTaskFiles,browserVerifier,lifecycle,
+  const reviewImages=process.env.FACTORY_REVIEW_IMAGES ? imageRegistry(process.env.FACTORY_REVIEW_IMAGES) : undefined;
+  const ctl = openController(db, runners.run, {visionModels:(process.env.FACTORY_VISION_MODELS??"").split(",").map(x=>x.trim()).filter(Boolean),reviewImages,concurrency:Infinity,candidateWorkspace: workspace,candidateExecutor,candidateTaskFiles,browserVerifier,lifecycle,
     loadReportEvidence:reportEvidence ? ()=>JSON.parse(readFileSync(reportEvidence,'utf8').replace(/^\uFEFF/,'')) : undefined,
     loadSkills:skillManifest ? ()=>loadProjectSkills(skillManifest) : undefined,applyStartupDefaults:true,designerTitles});
+  if(process.argv[2]==='--restart-epoch'){
+    const [, , ,id,plan,head]=process.argv;
+    const next=ctl.restartEpoch(id,Number(plan),head,runners.list());
+    ctl.close();
+    console.log(JSON.stringify({id:next.id,epoch:next.designRev-1,designHash:next.designHash,checks:next.epochSource.obligations.length}));
+    process.exit(0);
+  }
+  if(process.env.FACTORY_MAINTENANCE_FIX){
+    ctl.recordMaintenanceFix(JSON.parse(readFileSync(process.env.FACTORY_MAINTENANCE_FIX,'utf8').replace(/^\uFEFF/,'')));
+  }
   const refreshDesignerNames=()=>{
     try {
       const {mtimeMs,ctimeMs,size}=statSync(designerIndex);
@@ -555,7 +772,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     throw new Error('Designer 桥接需要本机 HTTP 地址和访问令牌');
   }
   if(bridgeUrl && ownedDesignerCwd) throw new Error('Designer 只能配置一种消息连接');
-  const designerSender=bridgeUrl ? async payload=>{
+  const sessionDirectory=process.env.FACTORY_SESSION_DIRECTORY;
+  let sessionManager;
+  if(sessionDirectory){
+    if(bridgeUrl || !notificationThread || pipe || !process.env.FACTORY_DESIGNER_APP_SERVER_MODEL) throw Error('托管会话需要直连的本机工作台和已绑定的 Designer');
+    const {SessionManager}=await import('./session-manager.mjs');
+    sessionManager=new SessionManager({directory:resolve(sessionDirectory),model:process.env.FACTORY_DESIGNER_APP_SERVER_MODEL,
+      executable:process.env.FACTORY_CODEX_EXECUTABLE});
+    const current=ctl.list().filter(run=>run.designerThreadId===notificationThread && run.state!=='superseded' && !run.archivedAt);
+    if(current.length!==1) throw Error('请选择仅有一个当前运行的 Designer');
+    if(current[0].designerDuty?.state==='active') throw Error('请先完成当前代班，再切换托管会话');
+    await sessionManager.attach(current[0]);
+    await sessionManager.restoreDiscussions();
+  }
+  const designerSender=sessionManager ? sessionManager.sender : bridgeUrl ? async payload=>{
     const response=await fetch(bridgeUrl,{method:'POST',headers:{'Authorization':'Bearer '+bridgeToken,'Content-Type':'application/json'},
       body:JSON.stringify(payload),signal:AbortSignal.timeout(executionLimits.designerWakeTimeoutMs),redirect:'error'});
     if(!response.ok) throw new Error('桌面消息桥接返回 HTTP '+response.status);
@@ -606,10 +836,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       return ()=>watcher.close();
     } catch { /* A page refresh still reads the index. */ }
   };
-  const server = serveFactory(ctl, runners, {desktopAgentTools,designerSender,factoryIdentity,factoryRegistry,factoryPublicBase:publicUrl?.href,manageDag:true,limitSettings:executionLimitSettings,refreshDesignerNames,subscribeDesignerNames,
+  const packetPath=process.env.FACTORY_STANDING_PACKET;
+  const standingPacket=packetPath ? JSON.parse(readFileSync(packetPath,'utf8').replace(/^\uFEFF/,'')) : undefined;
+  if(standingPacket?.library) standingPacket.library=loadLibrary(standingPacket.library);
+  const server = serveFactory(ctl, runners, {mediaRoot:db+'.media',sessionManager,standingPacket,relayMaintenance:process.env.FACTORY_DESIGNER_RELAY_MAINTENANCE==='1',relayToken:process.env.FACTORY_DESIGNER_RELAY_TOKEN,relayThread:notificationThread,desktopAgentTools,designerSender,factoryIdentity,factoryRegistry,factoryPublicBase:publicUrl?.href,manageDag:true,limitSettings:executionLimitSettings,refreshDesignerNames,subscribeDesignerNames,
     pipeToken,chatDuty,requireDesignerGrant:true,
     candidateEnabled:Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(pipe ? {path:factoryPipePath(pipe)} : {port,host:'127.0.0.1'}, () => {
+    if(sessionManager){
+      const bound=sessionManager.list().find(s=>s.boundThreadId===notificationThread);
+      sessionManager.handover(ctl.get(bound.runId));
+      server.once('close',()=>sessionManager.close());
+    }
     console.log('Software Factory  '+(pipe ? 'private pipe '+pipe : 'http://127.0.0.1:'+server.address().port));
     if(chatDuty) {
       let previous;

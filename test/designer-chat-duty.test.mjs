@@ -39,7 +39,7 @@ test('a fresh Designer command requires separate confirmation bound to the exact
     writeFileSync(source,[JSON.stringify(meta),JSON.stringify(injected),originalLines.split('\n')[1]].join('\n'));
     assert.equal(designerChatGrant(config),null);
     put('代班 10 小时');
-    const base='http://127.0.0.1:4234/factory/'+designer+'/';
+    const base='http://127.0.0.1:4191/factory/'+designer+'/';
     const pending=pollDesignerChatDuty(ctl,config,base);
     assert.equal(pending.state,'awaiting-confirmation');
     assert.equal(ctl.get(run.id).designerDuty,undefined);

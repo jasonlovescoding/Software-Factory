@@ -45,6 +45,12 @@
     }
   },
   "dispatch": {
+    "feature": {
+      "seconds": 259200,
+      "tokens": 100000000,
+      "costMicros": 100000000,
+      "concurrency": 30
+    },
     "maxCalls": 10,
     "taskCalls": 4,
     "taskTokenBudget": 0,

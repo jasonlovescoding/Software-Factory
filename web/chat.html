@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会话 · Software Factory</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/chat.css">
+<script type="module" src="/chat.mjs"></script>
+</head>
+<body class="chat-page">
+<header>
+  <div class="brand"><i class="brandmark" aria-hidden="true"></i><strong>Software Factory</strong><span class="chat-workspace-label">会话工作区</span></div>
+  <a class="chat-return" href="/">返回工作台</a>
+</header>
+<main class="chat-layout">
+  <aside class="chat-sidebar" aria-labelledby="sessions-title">
+    <div class="chat-sidebar-head"><h2 id="sessions-title">会话</h2><span id="session-count"></span><button type="button" id="new-discussion">＋ 新建讨论</button></div>
+    <nav id="sessions" aria-label="切换会话"></nav>
+    <nav id="role-records" aria-label="当前版本角色记录"></nav>
+    <p id="sessions-hint" class="muted" role="status">正在读取会话…</p>
+  </aside>
+  <section class="chat-main" aria-labelledby="thread-title">
+    <div class="chat-heading">
+      <div>
+        <div class="designer-heading"><h1 id="thread-title">会话</h1><button type="button" id="grant-designer" hidden>限时授权</button></div>
+        <p id="thread-meta" class="muted"></p>
+        <p id="session-scope" class="muted">可讨论和查阅任务。自动处置会单独标明执行结果。</p>
+      </div>
+      <label id="model-control" hidden>下一条消息<select aria-label="会话模型与推理强度" id="session-model"></select></label>
+      <a id="run-link" href="/" hidden>查看运行 ↗</a>
+    </div>
+    <div id="read-error" class="chat-error" role="alert" hidden></div>
+    <div id="transcript" class="chat-transcript" tabindex="0" aria-label="会话记录">
+      <div id="messages" class="chat-messages"></div>
+      <p id="empty" class="chat-empty">正在读取会话…</p>
+    </div>
+    <form id="compose" class="chat-compose" hidden>
+      <div class="chat-composer">
+        <textarea id="draft" aria-label="消息" rows="3" placeholder="输入消息…"></textarea>
+        <div class="chat-compose-actions">
+          <label for="task">引用任务</label>
+          <select id="task"><option value="">无</option></select>
+          <button type="submit" class="primary" id="send" disabled>发送 ↑</button>
+        </div>
+      </div>
+      <p id="send-status" role="status">Enter 发送 · Shift+Enter 换行</p>
+    </form>
+  </section>
+</main>
+<dialog id="create-discussion">
+  <form id="create-discussion-form">
+    <h2>新建讨论</h2>
+    <label for="discussion-title">讨论标题</label>
+    <input id="discussion-title" required placeholder="输入讨论标题">
+    <p id="discussion-error" class="chat-message-error" role="alert" hidden></p>
+    <div class="actions"><button id="cancel-discussion" type="button">取消</button><button id="submit-discussion" type="submit" class="primary">创建讨论</button></div>
+  </form>
+</dialog>
+</body>
+</html>

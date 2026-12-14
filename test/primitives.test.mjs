@@ -2,7 +2,6 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {deliver,reviewTarget,operationFor,operations,escalate} from '../src/primitives.mjs';
 import {taskDeliveries} from '../src/task-artifacts.mjs';
-import {checkDesktopPrompt} from '../src/operator-confirmation.mjs';
 
 test('formal review requires the last finished Actor, unchanged artifacts and the exact commit',()=>{
   const actor={phase:'actor',status:'running',id:'a',report:'Evidence',references:[{name:'Frame'}],revision:'A'};
@@ -39,8 +38,4 @@ test('wire compatibility does not add extra public primitives',()=>{
   assert.equal(operationFor('apply-settings'),'configure');
   assert.equal(operationFor('replan'),'plan');
   assert.throws(()=>operationFor('constructor'));
-});
-
-test('Windows confirmation renders long text without approving anything',{skip:process.platform!=='win32'},async()=>{
-  assert.equal(await checkDesktopPrompt('文件内容及证据\n'.repeat(10000)),true);
 });

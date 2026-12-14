@@ -1,3 +1,4 @@
+import {samplePreview} from './preview-sampling.mjs';
 import {executionLimits,operationTimeout,withOperationDeadline} from './execution-limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -40,7 +41,7 @@ export function readStaticCommit(repo,revision,paths) {
   return blobs;
 }
 
-export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser,evidenceOverlay,evidenceId,signal,expiresAt}) {
+export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser,afterScreenshot,evidenceOverlay,evidenceId,signal,expiresAt}) {
   if(expiresAt===undefined) {
     const budget=executionLimits.browserReplayTimeoutMs;
     expiresAt=performance.now()+budget;
@@ -118,6 +119,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
       return {file,sha256:digest(bytes)};
     };
     const screenshot=await saveScreenshot('frame.png',await page.screenshot({timeout:remaining()}));
+    if(afterScreenshot)await afterScreenshot(page,remaining,evidence);
     const observed=evidenceOverlay ? await captureBrowserSteps(page,evidenceOverlay.steps,
       (name,bytes)=>saveScreenshot('frame-'+name+'.png',bytes),signal,remaining) : undefined;
     signal?.throwIfAborted();
@@ -134,7 +136,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
   }
 }
 
-export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile,evidenceProfile}) {
+export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile,evidenceProfile,shared=false}) {
   if (!profile || typeof profile!=='object' || Array.isArray(profile) || !Object.keys(profile).length) {
     throw Error('Browser profile requires policies keyed by task ID');
   }
@@ -146,7 +148,84 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
     }
   }
   const overlays=parseBrowserEvidenceProfile(profile,evidenceProfile);
+  const ids=Object.keys(profile);
+  if(shared && (overlays.size || new Set(Object.values(profile).map(v=>JSON.stringify(v))).size!==1))
+    throw Error('共享浏览器验证要求所有场景完全一致且没有专属证据');
+  function resolvePolicy(taskId){
+    if(Object.hasOwn(profile,taskId))return taskId;
+    if(shared && /^[a-z0-9-]+$/.test(taskId))return '@shared';
+    throw Error('Missing registered browser policy for '+taskId);
+  }
+  for(const [id,policy] of Object.entries(profile)){
+    if(policy.sampling&&!policy.recipe)throw Error('Sampling requires a registered browser recipe');
+    if(!policy.recipe)continue;
+    if(overlays.has(id))throw Error('Register either a browser recipe or overlay per task');
+    validateProbe(policy.recipe,Object.fromEntries(new URLSearchParams(policy.query)));
+  }
+  async function captureViews(artifact,evidenceId,policy,key,baseline,signal,expiresAt){
+    const recipe=policy.recipe,queries=validateProbe(recipe,Object.fromEntries(new URLSearchParams(policy.query)));
+    if((recipe.compare&&!sha.test(baseline))||!sha.test(artifact.revision))throw Error('Invalid browser comparison revision');
+    expiresAt??=performance.now()+executionLimits.browserReplayTimeoutMs;
+      const dest=join(output,artifact.runId,evidenceId);
+      const receipt={runId:artifact.runId,designRev:artifact.designRev,planRev:artifact.planRev,taskId:artifact.taskId,attemptId:artifact.attemptId,revision:artifact.revision};
+      const result={receipt,evidenceId,revision:artifact.revision,policyKey:key,sharedScene:shared,entry:policy.entry,recipe,transport:'offline-routed-https',viewport:[1280,800],screenshots:{},observations:[]};
+      for(const [i,query] of queries.entries()){
+        const view={query};
+        for(const side of recipe.compare?['current','before']:['current']){
+          const name=side+'-'+(i+1),dir=join(dest,name),revision=side==='current'?artifact.revision:baseline;
+          const frame=await captureStaticCommit({chromium,chrome,repo,revision,paths:policy.paths,entry:policy.entry,selector:policy.selector,
+            query,output:dir,signal,expiresAt,expectedVersion:policy.expectedVersion,evidenceId,
+            receipt:side==='current'?receipt:{kind:'baseline-replay',label:name,revision,comparedTo:receipt},
+            afterScreenshot:side==='current'&&policy.sampling?async(page,remaining,evidence)=>{
+              evidence.preview=await samplePreview(page,policy.sampling,remaining);
+            }:undefined,
+            verifyBrowser:async(page,remaining)=>{
+              if(policy.readyGlobal)await page.waitForFunction(k=>Object.hasOwn(window,k)&&Boolean(window[k]),policy.readyGlobal,{timeout:remaining()});
+              if(side==='before')return {};
+              const measured=await page.evaluate(({read,call})=>{
+                const own=k=>Object.getOwnPropertyDescriptor(globalThis,k)?.value;
+                const values={};
+                let callStatus='not-requested';
+                if(call){
+                  const fn=own(call);
+                  if(typeof fn==='function'&&fn.length===0){
+                    try{fn();callStatus='returned';}catch{callStatus='threw';}
+                  }else callStatus='unavailable';
+                }
+                for(const k of read){
+                  const value=own(k);
+                  values[k]=value===undefined?{missing:true}:JSON.parse(JSON.stringify(value));
+                }
+                return {values,callStatus};
+              },recipe);
+              if(policy.sampling)measured.observedReadyMs=await page.evaluate(()=>performance.now());
+              return measured;
+            }});
+          if(frame.evidence?.preview){
+            const preview=frame.evidence.preview;
+            preview.candidateSha256=new Map(frame.staticFiles).get(policy.sampling.bundle);
+            if(!preview.candidateSha256)throw Error('Preview bundle not served');
+            preview.revision=revision;
+          }
+          const file='frame-'+name+'.png';
+          await writeFile(join(dest,file),readFileSync(join(dir,'frame.png')),{flag:'wx'});
+          result.screenshots[name]={file,revision,sha256:frame.screenshot.sha256};
+          view[side]={revision,browser:frame.browser,entry:frame.entry,screenshot:frame.screenshot.sha256,receiptSha256:frame.receiptSha256,...frame.evidence};
+        }
+        if(view.before)view.identicalPNG=view.before.screenshot===view.current.screenshot;
+        result.observations.push(view);
+      }
+      const json=JSON.stringify(result,null,2);
+      await writeFile(join(dest,'receipt.json'),json,{flag:'wx'});
+      return {...result,receiptSha256:digest(json)};
+    }
+  function availableViews(taskId){
+    const key=resolvePolicy(taskId),p=profile[key==='@shared'?ids[0]:key];
+    if(p.recipe)return p.recipe.variants.flatMap((_,i)=>p.recipe.compare?['current-'+(i+1),'before-'+(i+1)]:['current-'+(i+1)]);
+    return ['default-frame',...(overlays.get(taskId)?.steps??[]).filter(s=>s.op==='screenshot').map(s=>s.name)];
+  }
   return {
+    availableViews,resolvePolicy, browserScope:shared?{shared:true,views:availableViews(ids[0]),entry:profile[ids[0]].entry,query:profile[ids[0]].query}:{taskIds:ids,views:Object.fromEntries(ids.map(id=>[id,availableViews(id)]))},
     fingerprint:digest(JSON.stringify({chrome,profile})),
     readReference(runId,attemptId,browser,kind) {
       if(!/^[a-f0-9-]{36}$/.test(runId) || !/^[a-f0-9-]{36}$/.test(attemptId) ||
@@ -166,7 +245,7 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
       if(image && sha256!==(named ?? browser.screenshot)?.sha256) throw new Error('浏览器截图校验失败');
       if(!image) {
         const data=JSON.parse(bytes);
-        if(data.revision!==browser.revision || data.screenshot?.sha256!==browser.screenshot.sha256 ||
+        if(data.revision!==browser.revision || data.screenshot?.sha256!==browser.screenshot?.sha256 ||
            data.receipt?.attemptId!==browser.receipt.attemptId ||
            (browser.receiptSha256 && (data.evidenceId!==attemptId || sha256!==browser.receiptSha256))) {
           throw new Error('浏览器回执不匹配');
@@ -174,10 +253,11 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
       }
       return {name,bytes,sha256,image};
     },
-    async verify(artifact,reviewAttempt,signal,{expiresAt}={}) {
-      if (!Object.hasOwn(profile,artifact.taskId)) throw Error('Missing registered browser policy for '+artifact.taskId);
+    async verify(artifact,reviewAttempt,signal,{expiresAt,baseline}={}) {
+      const key=resolvePolicy(artifact.taskId);
       if (!/^[a-f0-9-]{36}$/.test(artifact.runId) || !/^[a-f0-9-]{36}$/.test(reviewAttempt)) throw Error('Invalid browser evidence identifiers');
-      const policy=profile[artifact.taskId];
+      const policy=profile[key==='@shared'?ids[0]:key];
+      if(policy.recipe)return captureViews(artifact,reviewAttempt,policy,key,baseline,signal,expiresAt);
       const destination=join(output,artifact.runId,reviewAttempt);
       const record=await captureStaticCommit({chromium,chrome,repo,revision:artifact.revision,paths:policy.paths,signal,expiresAt,
         entry:policy.entry,query:policy.query,selector:policy.selector,expectedVersion:policy.expectedVersion,receipt:{
@@ -189,7 +269,25 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
           return {readyGlobal:policy.readyGlobal};
         } : undefined});
       const {staticFiles,query,blocked,...summary}=record;
-      return {...summary,servedFiles:staticFiles.length};
+      return {...summary,servedFiles:staticFiles.length,policyKey:key,sharedScene:shared,entry:policy.entry,query};
     },
   };
+}
+
+export function validateProbe(recipe,parameters){
+  const validName=k=>typeof k==='string'&&/^__[a-zA-Z][a-zA-Z0-9_]*$/.test(k)&&k!=='__proto__';
+  if(!recipe||Object.keys(recipe).some(k=>!['read','call','variants','compare'].includes(k))||
+     !Array.isArray(recipe.read)||!recipe.read.every(validName)|| (recipe.call!=null&&!validName(recipe.call))||
+     typeof recipe.compare!=='boolean'||!Array.isArray(recipe.variants)||!recipe.variants.length)throw Error('Invalid browser evidence recipe');
+  const queries=recipe.variants.map(overrides=>{
+    if(!overrides||typeof overrides!=='object'||Array.isArray(overrides))throw Error('Invalid query');
+    const query=new URLSearchParams(parameters);
+    for(const [k,v] of Object.entries(overrides)){
+      if(!Object.hasOwn(parameters,k)||typeof v!=='string'||!/^[-a-zA-Z0-9_]+$/.test(v))throw Error('Unregistered browser parameter');
+      query.set(k,v);
+    }
+    return '?'+query;
+  });
+  if(new Set(queries).size!==queries.length)throw Error('Duplicate browser view');
+  return queries;
 }

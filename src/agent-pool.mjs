@@ -67,6 +67,7 @@ export function createRoleSlots() {
     };
   }
   return {
+    used:key=>scopes.get(key)?.used??0,
     tryAcquire(key,limit) {
       const scope=scopeFor(key);
       if(scope.used>=limit || scope.waiting.length) return null;

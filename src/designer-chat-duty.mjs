@@ -150,3 +150,22 @@ export function pollDesignerChatDuty(ctl,config,baseUrl,{managedHeartbeat=false,
     {managedHeartbeat,chatMessageId:request.id,issuedToken:token});
   return {started:true,deadline:lease.deadline,dutyId:lease.dutyId};
 }
+
+export function standingProof(config,run,challenge,after,now=Date.now()) {
+  if(!config.runId || run.id!==config.runId || config.designerThreadId!==run.designerThreadId ||
+      run.archivedAt || run.state==='superseded' || !Number.isFinite(after) || now-after>windowMs) return null;
+  const {header,lines}=readSource(config.source);
+  const meta=header.payload;
+  if(header.type!=='session_meta'||meta?.id!==config.designerThreadId||meta.originator!=='Codex Desktop'||
+     !meta.account_scoped||!meta.creator_account_id||!meta.creator_user_id) return null;
+  for(const line of lines.reverse()){
+    let entry;
+    try{entry=JSON.parse(line);}catch{continue;}
+    const p=entry.payload,at=Date.parse(entry.timestamp);
+    if(entry.type==='response_item' && p?.type==='message' && p.role==='assistant' &&
+      ['commentary','final_answer'].includes(p.phase) && /^msg_[a-z0-9-]+$/i.test(p.id) &&
+      at>=Math.max(after,Date.parse(config.enabledAt)) && at<=now && p.content?.length===1 &&
+      p.content[0].type==='output_text' && p.content[0].text?.trim()===challenge) return {messageId:p.id,at};
+  }
+  return null;
+}

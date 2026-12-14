@@ -20,7 +20,7 @@ function advisory(turn,key) {
   return {interventionId:key,analysis:value.analysis.trim(),suggestion:value.suggestion.trim()};
 }
 
-export function startDesignerAppServer({cwd,executable,signal}) {
+export function startDesignerAppServer({cwd,executable,signal,onNotification,onClose}) {
   const env={...process.env};
   for(const name of Object.keys(env)) {
     if(/^(?:FACTORY_|(?:CODEX|OPENAI|DEEPSEEK|SILICONFLOW)_API_KEY$)/i.test(name)) delete env[name];
@@ -36,6 +36,7 @@ export function startDesignerAppServer({cwd,executable,signal}) {
   function stop(error) {
     if(stopped) return;
     stopped=error;
+    onClose?.(error);
     for(const pending of [...requests.values(),...observers.values()]) pending.reject(error);
     requests.clear();
     observers.clear();
@@ -47,6 +48,7 @@ export function startDesignerAppServer({cwd,executable,signal}) {
   lines.on('line',line=>{
     let value;
     try {value=JSON.parse(line);} catch {return;}
+    if(value.method && value.id===undefined) onNotification?.(value.method,value.params);
     if(value.method && value.id!==undefined) {
       // No interactive server requests can be fulfilled by an unattended sender.
       send({id:value.id,error:{code:-32601,message:'Unsupported unattended client request'}});
@@ -104,7 +106,7 @@ export async function initializeDesignerAppServer(client) {
 export function createDesignerAppServerSender({threadId,cwd,executable,model,effort='low',timeoutMs=executionLimits.designerWakeTimeoutMs,open=startDesignerAppServer}) {
   if(!uuid.test(threadId) || !cwd || !model) throw Error('Designer App Server requires an exact thread, workspace and model');
   let tail=Promise.resolve();
-  async function deliver({key,threadId:target,prompt},reconcileOnly=false) {
+  async function deliver({key,threadId:target,prompt,relayDigest},reconcileOnly=false) {
     if(target!==threadId || typeof key!=='string' || !key ||
         (!reconcileOnly && (typeof prompt!=='string' || !prompt || prompt.length>executionLimits.designerWakePromptCharacters))) throw Error('Invalid bound Designer wake request');
     const marker='[software-factory-wake:'+createHash('sha256').update(threadId+'\0'+key).digest('hex')+']';
@@ -114,6 +116,15 @@ export function createDesignerAppServerSender({threadId,cwd,executable,model,eff
       const readPrevious=async()=>{
         const {thread}=await client.request('thread/read',{threadId,includeTurns:true});
         if(thread?.id!==threadId || !Array.isArray(thread.turns)) throw Error('Designer App Server returned a different or unreadable thread');
+        if(reconcileOnly && relayDigest){
+          const matches=thread.turns.filter(t=>t.status==='completed' && t.items?.some(i=>{
+            if(i.type!=='agentMessage'||i.phase==='commentary')return false;
+            const nonce=/^\[factory-received:([0-9a-f-]+)\]$/i.exec(i.text?.trim().split(/\r?\n/,1)[0])?.[1];
+            return uuid.test(nonce) && createHash('sha256').update(nonce).digest('hex')===relayDigest;
+          }));
+          if(matches.length>1) throw Error('Ambiguous Designer acknowledgement');
+          return matches[0];
+        }
         const previous=thread.turns.filter(turn=>turn.items?.some(item=>item.type==='userMessage' &&
           item.content?.some(input=>input.type==='text' && typeof input.text==='string' && input.text.startsWith(marker+'\n'))));
         if(previous.length>1) throw Error('Multiple Designer turns claim this wake request');
@@ -124,7 +135,13 @@ export function createDesignerAppServerSender({threadId,cwd,executable,model,eff
       // A new delivery can proceed only once this process owns the exact thread.
       // Never request a writer when a persisted turn already answers this key.
       if(!turn) {
-        const {thread}=await client.request('thread/resume',{threadId,cwd,model,sandbox:'read-only',approvalPolicy:'never',excludeTurns:true});
+        let thread;
+        try {
+          ({thread}=await client.request('thread/resume',{threadId,cwd,model,sandbox:'read-only',approvalPolicy:'never',excludeTurns:true}));
+        } catch(error) {
+          if(/already has an active writer/i.test(error.message)) error.code='designer-writer-busy';
+          throw error;
+        }
         if(thread?.id!==threadId) throw Error('Designer App Server returned a different resumed thread');
         turn=await readPrevious();
       }

@@ -45,13 +45,17 @@ test('chat CLI previews without writing, submits files, and appends a design rev
 test('first design via bound Designer uses the protected endpoint',async()=>{
   const thread='00000000-0000-7000-8000-000000000099';
   const ctl=openController(':memory:',()=>{},{designerTitles:new Map([[thread,'Test Designer']])});
-  const server=serveFactory(ctl,{list:()=>[]},{factoryIdentity:{owner:thread},confirmOperator:async()=>true});
+  let prompts=0;
+  const server=serveFactory(ctl,{list:()=>[]},{factoryIdentity:{owner:thread},confirmOperator:async()=>{prompts++;return true;}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const dir=await mkdtemp(join(tmpdir(),'factory-owner-'));
   try {
     const doc=join(dir,'design.md');
     await writeFile(doc,'# First design\nVerify first design.');
+    await assert.rejects(execute(process.execPath,[command,'--port',String(server.address().port),'--doc',doc,'--submit']),/designer-design/);
+    assert.equal(prompts,0);
     const {stdout}=await execute(process.execPath,[command,'--port',String(server.address().port),'--designer',thread,'--doc',doc,'--submit']);
+    assert.equal(prompts,1);
     assert.equal(ctl.get(JSON.parse(stdout).id).designerThreadId,thread);
   } finally {
     await new Promise(resolve=>server.close(resolve));

@@ -13,3 +13,13 @@ When the supplied evidence is sufficient but you cannot independently evaluate a
 Use the exact same `task-<id>.md` as the Actor. Return a concrete review artifact for this task, pointing to evidence. If the issue persists after the allowed retries, write the remaining gap and plausible next decision clearly so the Controller can bind that analysis into `post-mortem-task-<id>.md` for Planner.
 
 When independent verification can be split safely, use the Controller-listed evidence helpers at or below your actual model. You own the verdict. Identify concrete Actor errors separately from missing inputs, infrastructure problems, or unclear design. At the terminal review describe the remaining gap, cite the exact evidence, and propose a scoped patch, a new plan, or a Designer decision.
+
+### Illustrated artifacts
+
+Use a relevant screenshot, diagram or side-by-side comparison when it clarifies a decision, result or failure. Pair it with a short caption stating the source, version, conditions and what remains unproven. Reference registered images by exact relative path in Markdown ![caption](images/view.png) or static HTML <img src="images/view.png" alt="caption">. Include the image files with the document for registration or reference an existing image receipt. Never invent evidence or present a design reference as a measured result. If images are unavailable, explain the gap in text.
+
+## Visual handoff
+
+Use a fenced `factory-figure` JSON block for useful illustrations, e.g. `{"kind":"flow","title":"Handoff","items":["Source","Result"]}` or measured data `{"kind":"bars","title":"Elapsed (s)","items":[["Before",2],["After",1]]}`. Keep registered screenshots distinct from illustrations. Use a vision: choice when supplied to inspect registered pixels. State the source, exact view, remaining uncertainties and what should be captured when missing. Do not infer appearance from metadata.
+
+For `[visual:...]` require the exact registered views and observations for this candidate and its comparison baseline. A reference illustration, chart or output from a different attempt cannot establish visual acceptance. Report missing verification separately from a quality rejection.

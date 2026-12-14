@@ -246,3 +246,37 @@ export function roleAttemptsForRevision(run,phase,revision) {
   const repair=plan===run.plans.at(-1) ? (run.closeout?.repair?.attempts ?? []) : [];
   return taskAttemptsForPlan(run,plan,[...plan.tasks.flatMap(task=>task.attempts),...repair]);
 }
+
+// Prefer the dispatch receipt. Legacy events only have the time and sometimes a task prefix.
+export function logOrigin(run,e){
+  if(e.kind==='resumed'&&!e.attemptId&&run.events){
+    const i=run.events.indexOf(e);
+    const previous=i>0&&run.events.slice(0,i).findLast(x=>['resumed','execution-paused'].includes(x.kind));
+    if(previous?.kind==='execution-paused'&&previous.attemptId)e={...e,taskId:previous.taskId,attemptId:previous.attemptId,role:previous.role};
+  }
+  const plans=run.plans??[], planners=run.plannerAttempts??[];
+  const planner=e.attemptId&&planners.find(a=>a.id===e.attemptId);
+  const seq=planner?.planVer??planner?.targetPlanVer??e.planSeq;
+  let plan=plans.find(p=>p.rev===seq),task,attempt;
+  if(e.attemptId&&!planner){
+    for(const p of plans){
+      const t=p.tasks.find(t=>t.attempts?.some(a=>a.id===e.attemptId));
+      if(!t)continue;
+      attempt=t.attempts.find(a=>a.id===e.attemptId);
+      plan=plans.find(v=>v.rev===attempt.planSeq)??p;
+      task=plan.tasks.find(x=>x.id===t.id);
+      break;
+    }
+  }
+  if(!plan && seq==null){
+    const published=planners.filter(a=>a.planVer!=null&&Date.parse(a.finishedAt)<=Date.parse(e.at)).at(-1);
+    plan=plans.find(p=>p.rev===published?.planVer);
+  }
+  const prefix=e.message?.split(' · ')[0];
+  task??=plan?.tasks.find(t=>t.id===(e.taskId??prefix));
+  const role=e.role??(e.kind?.startsWith('designer-')?'Designer':planner?'planner':attempt?.phase??
+    (task&&e.message?.startsWith(task.id+' · Actor 候选 ')?'actor':/^激活计划 /.test(e.message)?'planner':'Controller'));
+  const c=plan?.version??e.version;
+  const version=c?'epoch '+c.epoch+' / ver '+c.ver+' / rev '+c.rev:'epoch '+(run.designRev-1)+(planner?' · 待发布':'');
+  return {plan,task,role,version};
+}

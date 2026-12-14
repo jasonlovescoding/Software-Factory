@@ -12,7 +12,7 @@ const owner=randomUUID();
 const names=new Map([[owner,'独立 Designer']]);
 let sessionName='独立 Designer';
 const runner=Object.assign(async phase=>{
- if(phase==='planner') return {plan:'Check report',tasks:[{id:'river',title:'柴桑复核样例',instruction:'Return evidence',criteria:'Independent review'}]};
+ if(phase==='planner') return {plan:'Check report',tasks:[{id:'river',title:'交付复核样例',instruction:'Return evidence',criteria:'Independent review'}]};
  if(phase==='actor') return {report:'# 原始交付\n\n固定响应的证据。'};
  throw Object.assign(new Error('评审输出达到上限'),{diagnostic:{code:'http-output-truncated'},request:{finishReason:'length'}});
 },{available:()=>true});
@@ -33,7 +33,7 @@ const b=await chromium.launch({executablePath:process.env.FACTORY_TEST_CHROME,he
 try {
  const errors=[]; const page=await b.newPage(); page.on('pageerror',error=>errors.push(error.message)); page.setDefaultTimeout(5000);
  await page.goto('http://127.0.0.1:'+server.address().port);
- const overview=page.locator('.workbench-issue').filter({hasText:'柴桑复核样例'});
+ const overview=page.locator('.workbench-issue').filter({hasText:'交付复核样例'});
  await overview.getByRole('link',{name:'查看处理办法'}).click();
  const card=page.locator('.inbox-ticket.inbox-target');
  await card.getByText(/已通知 Designer/).waitFor();
@@ -55,8 +55,11 @@ try {
  assert.match(messages[1].prompt,/请复评同一份报告/);
  assert.equal(ctl.get(run.id).interventions[0].id,grant.interventionId);
  assert.equal(await card.getByRole('button',{name:'发送给 Designer'}).count(),0);
- await card.getByRole('button',{name:'查看最新交付报告'}).click();
- await page.locator('#detail[open] .delivery-evidence').getByText('原始交付',{exact:true}).waitFor();
+ const [report]=await Promise.all([page.waitForEvent('popup'),card.getByRole('link',{name:/查看最新交付报告/}).click()]);
+ await report.locator('.reading-page').getByText('原始交付',{exact:true}).waitFor({timeout:5000});
+ await report.reload();
+ await report.locator('.reading-page').getByText('原始交付',{exact:true}).waitFor({timeout:5000});
+ await report.close();
  sessionName='Designer 改名后的名称';
  await page.reload();
  await page.locator('.designer-session-tag').filter({hasText:sessionName}).first().waitFor();
@@ -89,20 +92,29 @@ test('operator pause survives refresh, resume only releases dispatch and Audit s
     const page=await browser.newPage();
     page.setDefaultTimeout(5000);
     await page.goto('http://127.0.0.1:'+server.address().port+'/?run='+run.id);
-    page.once('dialog',dialog=>dialog.accept('先核对原始资料'));
-    await page.getByRole('button',{name:'暂停派工'}).click();
-    const card=page.locator('.inbox-ticket').filter({hasText:'先核对原始资料'});
+
+    for(const value of ['验收实例','']){
+      await page.getByText('改名',{exact:true}).click();
+      await page.locator('#instance-title').fill(value);
+      await page.locator('#rename-instance button[type=submit]').click();
+      await page.waitForSelector('#rename-instance:not([open])',{state:'attached'});
+      await page.reload();
+      await page.locator('.instance-heading h1').filter({hasText:value||'Testing'}).waitFor();
+      assert.equal(ctl.get(run.id).designerThreadId,owner);
+    }
+    await page.getByRole('button',{name:'Ⅱ 暂停'}).click();
+    const card=page.locator('.inbox-ticket').filter({hasText:'已暂停后续派工'});
     await card.waitFor();
     await page.reload();
     await card.waitFor();
     await ctl.drain();
     assert.deepEqual(phases,['planner']);
-    await card.getByRole('button',{name:'解除暂停'}).click();
+    await page.getByRole('button',{name:'▶ 继续'}).click();
     await card.waitFor({state:'detached'});
     await ctl.drain();
     await page.locator('.inbox-ticket').filter({hasText:'最终 Audit'}).waitFor();
     assert.deepEqual(phases,['planner','actor','critic']);
-    assert.equal(approvals.length,2);
+    assert.equal(approvals.length,0);
     assert.equal(ctl.get(run.id).state,'audit');
   } finally {
     await browser.close();
@@ -110,7 +122,7 @@ test('operator pause survives refresh, resume only releases dispatch and Audit s
     ctl.close();
   }
 });
-test('routing Save reuses the approved page until reload', {skip:!process.env.FACTORY_TEST_CHROME || !process.env.FACTORY_TEST_PLAYWRIGHT},async()=>{
+test('direct workbench Save needs no desktop prompt even after reload', {skip:!process.env.FACTORY_TEST_CHROME || !process.env.FACTORY_TEST_PLAYWRIGHT},async()=>{
   const {chromium}=createRequire(import.meta.url)(process.env.FACTORY_TEST_PLAYWRIGHT);
   const providers=createRunners();
   const ctl=openController(':memory:',providers.run,{applyStartupDefaults:true});
@@ -126,12 +138,51 @@ test('routing Save reuses the approved page until reload', {skip:!process.env.FA
       const button=p.locator('#saveDispatch');
       await button.waitFor();
       assert.equal(await button.innerText(),'保存');
+      await p.click('[data-pane="services"]');
+      await p.waitForSelector('#visionModel');
+      assert.equal(await p.locator('#visionModel').inputValue(),count===2?'deepseek-flash':'');
+      await p.locator('#visionModel').selectOption(count===2?'':'Qwen/Qwen3.5-35B-A3B');
+      await Promise.all([p.waitForResponse(r=>r.url().endsWith('/api/dispatch')&&r.request().method()==='POST'),p.click('#saveLadder')]);
+      await p.waitForFunction(()=>document.querySelector('#ladderStatus').textContent.includes('视觉模型已保存'));
+      await p.click('[data-pane="routing"]');
       for(let i=0;i<count;i++){
         const response=p.waitForResponse(r=>r.url().endsWith('/api/dispatch')&&r.request().method()==='POST');
         await button.click();assert.equal((await response).status(),200);
       }
       await p.reload();
     }
-    assert.deepEqual(prompts,[true,true]);
+    assert.deepEqual(prompts,[]);
   }finally{await b.close();server.close();ctl.close()}
+});
+
+test('live workbench grants and revokes without an external prompt, other callers cannot grant',{skip:!process.env.FACTORY_TEST_CHROME||!process.env.FACTORY_TEST_PLAYWRIGHT},async()=>{
+ const owner=randomUUID(),providers=createRunners(),ctl=openController(':memory:',providers.run,{designerTitles:new Map([[owner,'Test']])});
+ const run=ctl.submitDesignerDesign({designerThreadId:owner,expectedPlanRev:0,design:'Example'});
+ const chatDuty={runId:run.id,designerThreadId:owner,enabledAt:new Date().toISOString()};
+ const server=serveFactory(ctl,providers,{chatDuty,sessionManager:{list:()=>[{threadId:owner}]}});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const base='http://127.0.0.1:'+server.address().port;
+ const {chromium}=createRequire(import.meta.url)(process.env.FACTORY_TEST_PLAYWRIGHT);
+ const browser=await chromium.launch({executablePath:process.env.FACTORY_TEST_CHROME,headless:true});
+ try{
+   const p=await browser.newPage();p.setDefaultTimeout(5000);
+   const url=base+'/api/designer-window';
+   const body=JSON.stringify({id:run.id,threadId:owner,minutes:60,scopes:['audit']});
+   const raw=headers=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...headers},body});
+   assert.equal((await raw({})).status,403);
+   assert.equal((await raw({'sec-fetch-site':'same-origin'})).status,409);
+   await p.goto(base+'/?run='+run.id);
+   await p.locator('.grant-open').click();
+   await p.locator('dialog input[value=audit]').check();
+   const post=async selector=>{
+     const [res]=await Promise.all([p.waitForResponse(r=>r.url()===url),selector.click()]);
+     assert.equal(res.status(),200,await res.text());
+   };
+   await post(p.getByRole('button',{name:'确认授权'}));
+   const grant=ctl.get(run.id).authorityWindow;
+   assert.deepEqual(grant.scopes,['audit']);assert.equal(Date.parse(grant.deadline)-Date.parse(grant.startedAt),36000000);
+   await p.reload();
+   await post(p.getByRole('button',{name:'撤销授权'}));
+   assert.ok(ctl.get(run.id).authorityWindow.revokedAt);
+ }finally{await browser.close();server.closeAllConnections();server.close();ctl.close()}
 });

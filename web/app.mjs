@@ -1,4 +1,5 @@
-import { countRequests, countAgents, roleAttemptsForRevision, taskAttemptsForPlan, modelRequests, summarizeUsage, observedColumns, budgetStatus, plannerAttemptsForPlan, formatEstimatedCost, formatRecordedCost, setUsagePricing, pricingSources, usdCnyReference } from './usage.mjs';
+import {drawReportFigure,markImage} from './report-figure.mjs';
+import { logOrigin, countRequests, countAgents, roleAttemptsForRevision, taskAttemptsForPlan, modelRequests, summarizeUsage, observedColumns, budgetStatus, plannerAttemptsForPlan, formatEstimatedCost, formatRecordedCost, setUsagePricing, pricingSources, usdCnyReference } from './usage.mjs';
 import { feedbackActions, taskDeliveries, failureReport, effectiveTaskState, unmetTaskDependencies, describeTaskState, taskIntervention, canGiveTaskFeedback, fillLegacyTaskNumbers, featureStatus } from '../src/task-artifacts.mjs';
 const $ = id => document.getElementById(id);
 const states = {
@@ -29,13 +30,33 @@ let listIndex = 0, candidateEnabled = false;
 let runtime = {}, runtimeRequest;
 let runs = [], connections = [], selected, previousId, viewedRev, fingerprint = '', requestVersion = 0;
 const selectedRun = () => runs.find(item => item.id === selected);
+const instanceName=run=>run.instanceName||designerName(run);
 const designerName = run => run.designerName ?? run.title;
-let featurePane='progress', viewAll='';
+let featurePane=new URLSearchParams(globalThis.location?.search).get('pane')==='chat'?'chat':'progress', viewAll='';
 let initialTaskLink=new URLSearchParams(globalThis.location?.search);
+if(initialTaskLink.has('plan'))viewedRev=Number(initialTaskLink.get('plan'));
 const factoryPrefix=globalThis.location?.pathname.match(/^\/factory\/[a-f0-9-]{36}(?=\/)/)?.[0] ?? '';
 const factoryApi=path=>factoryPrefix+'/api/'+path;
 const factoryPage=factoryPrefix+'/';
 const runLink=(id,page=factoryPage)=>id ? page+'?'+new URLSearchParams({run:id}) : page;
+const chatLink=id=>'/chat.html?'+new URLSearchParams({thread:id});
+let hostedSessions=false, hostedDesigners=new Map();
+let hostedDirectoryRequest, hostedDirectoryUntil=0;
+async function hostedDirectory(enabled) {
+  if(!enabled) return new Map();
+  if(!hostedDirectoryRequest || Date.now()>=hostedDirectoryUntil) {
+    hostedDirectoryUntil=Date.now()+10000;
+    hostedDirectoryRequest=fetch('/api/sessions').then(response=>{
+      if(!response.ok) throw new Error();
+      return response.json();
+    }).then(({sessions})=>new Map(sessions.flatMap(item=>[
+      [item.threadId,{id:item.threadId}],
+      ...(item.boundThreadId && item.boundThreadId!==item.threadId
+        ? [[item.boundThreadId,{id:item.threadId,desktop:true}]] : []),
+    ]))).catch(()=>hostedDesigners);
+  }
+  return hostedDirectoryRequest;
+}
 let projectFactories;
 const reconciliationIntervalMs=5*60_000;
 let runEvents, refreshTimer;
@@ -77,14 +98,6 @@ function renderFeatureStatus(parent,run) {
   badge.dataset.state=status;
 }
 const ticketLabel=(dispatch,id)=>dispatch.ticketOrder?.find(ticket=>ticket.id===id)?.label ?? id;
-function dispatchSummary(dispatch) {
-  return Object.entries(roleLabels).map(([phase,label])=>{
-    const role=dispatch.policy?.roles[phase];
-    if (!role) return label+' · '+(dispatch.routes?.[phase] ?? '—');
-    const model=ticketLabel(dispatch,role.ticket) || [role.model || role.provider,role.effort].filter(Boolean).join(' · ');
-    return label+' · '+model+(role.ceiling ? '，最高 '+ticketLabel(dispatch,role.ceiling) : '')+'，智能体上限 '+role.maxCalls+(role.protection?.costMicros?'，单次费用上限 '+dollarsMicros(role.protection.costMicros):'');
-  }).concat('每节点 Actor 返工上限 '+dispatch.maxRedoes).join('\n');
-}
 
 function add(parent, tag, value, className) {
   const element = document.createElement(tag);
@@ -115,7 +128,7 @@ function documentArtifact(parent, filename, content, path) {
 }
 async function api(path, input) {
   const response = await fetch(factoryApi(path), input === undefined ? undefined : {
-    method:'POST', headers:{'Content-Type':'application/json',...(operatorPage && ['task-feedback','dispatch','ladder-save'].includes(path) ? {'X-Factory-Page':operatorPage} : {})}, body:JSON.stringify(input),
+    method:'POST', headers:{'Content-Type':'application/json',...(operatorPage ? {'X-Factory-Page':operatorPage} : {})}, body:JSON.stringify(input),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
@@ -128,14 +141,18 @@ function showError(error) {
 async function refresh(force = false) {
   const request = ++requestVersion;
   runtimeRequest ??= api('runtime').catch(()=>({}));
-  const [data,instance,policy]=await Promise.all([api('runs'),runtimeRequest,api('dispatch').catch(()=>null)]);
+  const [data,instance,policy,rootRuntime]=await Promise.all([api('runs'),runtimeRequest,api('dispatch').catch(()=>null),
+    factoryPrefix ? fetch('/api/runtime').then(response=>response.json()).catch(()=>null) : runtimeRequest]);
+  const directory=await hostedDirectory(rootRuntime?.hostedSessions===true);
   runtime=instance;
   connectRunEvents();
   refreshPricing();
   if (request !== requestVersion) return;
-  $('health').textContent = runtime.feedbackDemo ? '洛阳案例 · 反馈演示' : runtime.readOnly ? '只读快照' : 'Controller 在线';
+  hostedSessions=rootRuntime?.hostedSessions===true;
+  hostedDesigners=directory;
+  $('health').textContent = runtime.feedbackDemo ? '反馈演示' : runtime.readOnly ? '只读快照' : 'Controller 在线';
   taskTokenBudget=policy?.taskTokenBudget ?? taskTokenBudget;
-  const next = JSON.stringify([data,taskTokenBudget,Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
+  const next = JSON.stringify([data,taskTokenBudget,hostedSessions,Array.from(directory),Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
   if (!force && next === fingerprint) return;
   fingerprint = next;
   runs = data.map(fillLegacyTaskNumbers);
@@ -143,7 +160,7 @@ async function refresh(force = false) {
     if(!runs.some(run=>run.interventions?.some(issue=>issue.id===id))) replyDrafts.delete(id);
   }
   const linkedRun=initialTaskLink && runs.find(run=>run.id===initialTaskLink.get('run'));
-  const linkedTask=linkedRun?.plans.at(-1)?.tasks.find(task=>task.id===initialTaskLink.get('task'));
+  const linkedTask=!initialTaskLink?.has('read')&&linkedRun?.plans.at(-1)?.tasks.find(task=>task.id===initialTaskLink.get('task'));
   if(linkedRun) selected=linkedRun.id;
   initialTaskLink=null;
   if (!selectedRun()) selected = undefined;
@@ -250,7 +267,7 @@ function renderUsageSummaries(parent,scopes,{run,plan}={}) {
   const top=add(parent,'div','','usage-summary-top'+(plan && run?' has-planner':''));
   if (plan && run) {
     const planner=add(top,'section','','panel usage-summary planner-usage planner-inline');
-    add(planner,'h2','任务流水线 · Planner');
+    const heading=add(planner,'h2','任务流水线 · Planner');roleLink(heading,run,plan,null,'planner','查看会话 ↗');
     swarmUsage(planner,plannerAttemptsForPlan(run,plan),'planner',run,
       {used:run.plans.indexOf(plan)},'',false,plan);
   }
@@ -318,24 +335,6 @@ function taskModels(panel, task, run) {
   }
 }
 
-function requestLabel(request, label='请求') {
-  if (!request) return '';
-  const result=request.transport==='codex-cli'
-    ? ['Codex CLI',Number.isInteger(request.exitCode)?'退出 '+request.exitCode:'',request.timedOut?'超时':'',
-      '会话 '+request.sessions+' · 完成轮次 '+request.turnsCompleted+' · 失败轮次 '+request.turnsFailed,
-      Number.isInteger(request.turnsStarted)?'发起轮次 '+request.turnsStarted:'',
-      '工具事件 '+Object.entries(request.toolItems).filter(([,n])=>n>0).map(([kind,n])=>kind+' '+n).join('、')]
-    : [Number.isInteger(request.status)?'HTTP '+request.status:'未收到 HTTP 状态',request.finishReason,
-      Number.isInteger(request.headersMs)?'等响应头 '+seconds(request.headersMs):'',
-      Number.isInteger(request.firstFrameMs)?'首帧 '+seconds(request.firstFrameMs):'',
-      Number.isInteger(request.firstContentMs)?'首段正文 '+seconds(request.firstContentMs):'',
-      Number.isInteger(request.timeoutMs)?'超时上限 '+seconds(request.timeoutMs):'',
-      Number.isInteger(request.maxTokens)?'请求输出上限 '+tokenNumber(request.maxTokens)+' Token':'',
-      request.traceId ? 'Trace '+request.traceId : ''];
-  return [label,...result,seconds(request.durationMs),
-    Number.isInteger(request.promptChars)?'输入 '+tokenNumber(request.promptChars)+' 字符 / '+tokenNumber(request.promptBytes)+' 字节':'',
-    Number.isInteger(request.outputChars)?'输出 '+tokenNumber(request.outputChars)+' 字符':''].filter(Boolean).join(' · ');
-}
 
 function openArtifact(parent,label,url) {
   try {
@@ -348,13 +347,48 @@ function openArtifact(parent,label,url) {
   } catch {}
 }
 
-function reportText(parent,markdown,base) {
+async function mediaHash(text){
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
+}
+function reportText(parent,markdown,base,refs=[]) {
+  const runId=selectedRun()?.id;
+  let digest;
+  const picture=(holder,alt,path)=>{
+    const a=add(holder,'a','','document-image'),img=add(a,'img');
+    a.target='_blank';a.rel='noopener';img.alt=alt||path;img.loading='lazy';
+    img.onerror=()=>a.replaceWith(document.createTextNode('图片未登记或不可用 · '+img.alt));
+    if(/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(path)){
+      img.src=path;a.removeAttribute('target');return;
+    }
+    const ref=refs.find(r=>r.kind==='image'&&r.path===path&&/^[a-f0-9-]{36}$/.test(r.source)&&/^[a-f0-9]{64}$/.test(r.sha256));
+    if(ref){a.href=img.src=factoryApi('evidence/'+runId+'/'+ref.source+'/'+ref.sha256);return;}
+    digest??=mediaHash(markdown.replace(/\r\n?/g,'\n').trim());
+    Promise.all([digest,mediaHash(path.replace(/^\.\//,''))]).then(([doc,name])=>{
+      a.href=img.src=factoryApi('document-image/'+runId+'/'+doc+'/'+name);
+    }).catch(img.onerror);
+  };
+  if(/^\s*<(?:!doctype html|html\b|article\b|section\b|div\b|img\b|body\b)/i.test(markdown)){
+    const template=document.createElement('template');template.innerHTML=markdown;
+    const safe=new Set('article section div span h1 h2 h3 h4 h5 h6 p strong em small b i ul ol li blockquote pre code br hr figure figcaption table thead tbody tfoot tr th td details summary'.split(' '));
+    function copy(to,from){
+      for(const child of from.childNodes){
+        if(child.nodeType===3){to.append(child.data);continue;}
+        const tag=child.localName;
+        if(!tag||['script','style','head','iframe','object','svg','template','noscript'].includes(tag))continue;
+        if(tag==='img')picture(to,child.getAttribute('alt'),child.getAttribute('src')??'');
+        else copy(safe.has(tag)?add(to,tag):to,child);
+      }
+    }
+    copy(parent,template.content);return;
+  }
   const inline=(element,text)=>{
-    const pattern=/`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g;
+    const pattern=/`([^`]+)`|\*\*([^*]+)\*\*|!?\[([^\]]*)\]\(([^)\s]+)\)/g;
     let last=0;
     for(const match of text.matchAll(pattern)) {
       element.append(text.slice(last,match.index));
-      if (match[1]) add(element,'code',match[1]);
+      if(match[0].startsWith('!['))picture(element,match[3],match[4]);
+      else if (match[1]) add(element,'code',match[1]);
       else if (match[2]) add(element,'strong',match[2]);
       else {
         try {
@@ -375,6 +409,11 @@ function reportText(parent,markdown,base) {
   const tableCells=line=>line.trim().replace(/^\||\|$/g,'').split('|').map(cell=>cell.trim());
   for(let index=0;index<lines.length;index++) {
     const line=lines[index];
+    if(!code&&/^\s*```factory-figure\s*$/.test(line)){
+      const end=lines.indexOf('```',index+1);
+      flush();
+      if(end>index&&drawReportFigure(parent,lines.slice(index+1,end).join('\n'),add)){index=end;continue}
+    }
     if(/^\s*```/.test(line)) {
       flush();block=undefined;
       if(code) code=undefined;
@@ -403,7 +442,7 @@ function reportText(parent,markdown,base) {
     } else if(list) {
       flush();
       const type=/^[0-9]/.test(list[1])?'ol':'ul';
-      if(block?.localName!==type) block=add(parent,type,'');
+      if(block?.localName!==type){block=add(parent,type,'');if(type==='ol')block.start=parseInt(list[1],10);}
       inline(add(block,'li',''),list[2]);
     } else if(/^>\s?/.test(line)) {
       flush();block=undefined;inline(add(parent,'blockquote',''),line.replace(/^>\s?/,''));
@@ -481,6 +520,133 @@ function showFeedback(parent,version,task,run,plan,versions) {
   }
 }
 
+const taskTitle=task=>(task.number?'T-'+task.number+' · ':'')+task.title;
+function briefText(value){
+  const text=String(value??'').replace(/\s+/g,' ').trim();
+  return text.length>100?text.slice(0,99)+'…':text;
+}
+function readLink(parent,label,run,params){
+  const link=add(parent,'a',label+' ↗','read-link');
+  link.href=runLink(run.id)+'&'+new URLSearchParams(params);
+  link.target='_blank';link.rel='noopener';
+  return link;
+}
+function readTask(parent,label,run,plan,task,kind,version){
+  readLink(parent,label,run,{read:kind,plan:plan.rev,task:task.id,...(version?{attempt:version.actorAttemptId??'',review:version.review?.id??''}:{})});
+}
+function renderReader(root,run,q){
+  const kind=q.get('read'),plan=run.plans.find(p=>String(p.rev)===q.get('plan'));
+  const task=plan?.tasks.find(t=>t.id===q.get('task'));
+  const paper=add(root,'article','','reading-page');
+  const nav=add(paper,'nav');
+  add(nav,'a','← 任务进展').href=runLink(run.id)+(plan?'&plan='+plan.rev:'');
+  add(nav,'span',instanceName(run));
+  action(nav,'打印',()=>window.print());
+  function section(title,text,refs=[]){
+    if(!text)return;
+    const part=add(paper,'section','','rendered-markdown');
+    add(part,'h2',title);
+    reportText(part,text,undefined,refs);
+  }
+  const missing=()=>add(paper,'p','此版本的记录已不可用，请返回任务进展查看当前记录。');
+  if(kind==='event'){
+    const e=run.events.find((v,i)=>(v.id??'legacy-'+i)===q.get('event'));
+    if(!e)return missing();
+    add(paper,'h1','运行日志');renderEventTime(paper,e.at);
+    const {version,task,role}=logOrigin(run,e);
+    section([version,task?taskTitle(task):e.taskId,roleLabels[role]??role].filter(Boolean).join(' · '),e.message);return;
+  }
+  if(kind==='issue'){
+    const issue=run.interventions.find(i=>i.id===q.get('issue'));
+    if(!issue)return missing();
+    add(paper,'h1',issueHeading(issue));section('问题',issue.reason);section('下一步',issueNext(issue));
+    section('消息回执',issueProgress[issue.progress]);
+    const d=run.standingDecisions?.findLast(d=>d.state==='applied'&&d.interventionId===issue.id);
+    const advice=run.designerInboxReceipts?.find(r=>r.key===issue.id)?.advice;
+    section('Designer 分析',advice?.analysis);section('建议',advice?.suggestion);
+    section('Designer 判断',d?.note);section('复现依据',d?.evidence);return;
+  }
+  if(!task)return missing();
+  add(paper,'h1',taskTitle(task));
+  const c=coordinates(run,plan);
+  const meta=add(paper,'p','epoch '+c.epoch+' / ver '+c.ver+' / rev '+c.rev,'muted');
+  if(kind==='task')return section('任务说明',task.workOrder?.markdown??task.instruction);
+  if(kind==='postmortem')return section('失败复盘',task.postMortem??failureReport(task,run.id));
+  if(kind==='attempt'){
+    const a=task.attempts.find(a=>a.id===q.get('attempt'));
+    if(!a)return missing();
+    section(roleLabels[a.phase]||'执行记录',[a.report,a.reason,a.error,a.diagnostic?.code,a.referenceError].filter(Boolean).join('\n\n'));
+    for(const ref of a.references??[])section(ref.path,ref.excerpt);
+    return;
+  }
+  const version=taskDeliveries(task).find(v=>(v.actorAttemptId??'')===q.get('attempt'));
+  if(!version)return missing();
+  const review=[version.review,...version.reviewHistory].find(r=>r?.id===q.get('review'));
+  meta.append(' · 第 '+version.number+' 次尝试');
+  if(q.get('review')&&!review)return missing();
+  const actorRefs=task.attempts.find(a=>a.id===version.actorAttemptId)?.references??[];
+  const reportRefs=[...actorRefs,...(review?.references??[])];
+  const b=review?.browser;
+  const captures=(task.browserReplays??[]).filter(rec=>rec.actorAttemptId===version.actorAttemptId&&rec.revision===version.revision&&
+    rec.browser?.observations?.length&&rec.browser.receipt?.attemptId===version.actorAttemptId&&rec.browser.receipt.revision===version.revision&&
+    review&&Date.parse(rec.at)<=Date.parse(review.startedAt));
+  if(b?.evidenceId===review?.id&&b?.receipt?.attemptId===version.actorAttemptId&&b?.revision===version.revision&&b?.receipt?.revision===version.revision&&b?.evidenceId)
+    captures.unshift({browser:b,evidenceId:b.evidenceId,revision:b.revision});
+  const toc=add(paper,'div','','reading-toc');
+  for(const [id,label,has] of [['review','Critic 评审',review?.reason],['delivery','Actor 交付',version.report||version.actorError],['evidence','引用证据',captures.length||reportRefs.length||version.links.length]]){
+    if(has)add(toc,'a',label).href='#'+id;
+  }
+  add(paper,'div').id='review';
+  const gallery=add(paper,'div');
+  if(captures.length)gallery.id='evidence';
+  for(const helper of review?.delegation?.helpers??[]){
+    if(helper.observed&&helper.status==='finished')section('视觉核对 · '+helper.model,helper.report);
+  }
+  section('Critic 评审',review?.reason,review?.references??[]);
+  add(paper,'div').id='delivery';
+  if(captures.length)add(paper,'a','查看浏览器验收图 ↑').href='#evidence';
+  section('Actor 交付',version.report??version.actorError,actorRefs);
+  if(!captures.length)add(paper,'div').id='evidence';
+  for(const rec of captures){
+    const base=factoryApi('browser-replay/'+run.id+'/'+rec.evidenceId+'/');
+    const panel=add(gallery,'section','','rendered-markdown');
+    add(panel,'h2','浏览器验收 · '+rec.revision.slice(0,12));
+    const link=add(panel,'a','查看完整采证回执 ↗');link.href=base+'receipt';link.target='_blank';link.rel='noopener';
+    const views=add(panel,'div');views.style.cssText='display:grid;grid-template-columns:minmax(0,1fr);gap:16px';
+    if(!rec.browser.observations){
+      const shots=Object.entries(rec.browser.screenshots??{});
+      if(rec.browser.screenshot)shots.unshift(['default-frame',rec.browser.screenshot]);
+      for(const [id,shot] of shots){
+        const fig=add(views,'figure'),a=add(fig,'a');
+        a.href=base+(shot===rec.browser.screenshot?'frame':id+'.png');a.target='_blank';a.rel='noopener';
+        const img=add(a,'img');img.src=a.href;img.alt=id;
+        markImage(img,(review.delegation?.helpers??[]).flatMap(h=>h.marks??[]).filter(m=>m.id===id&&m.sha256===shot.sha256));
+        add(fig,'figcaption','实机截图 · '+id);
+      }
+      continue;
+    }
+    rec.browser.observations.forEach((v,i)=>{
+      const view=add(views,'div');
+      add(view,'h3',v.query+' · '+(v.before?(v.identicalPNG?'两张截图完全相同':'截图存在差异'):'当前候选'));
+      const pair=add(view,'div');pair.style.cssText='display:flex;gap:6px';
+      for(const side of ['before','current'])if(v[side]){
+        const figure=add(pair,'figure');figure.style.flex='1';figure.style.minWidth='0';figure.style.margin='0';
+        const a=add(figure,'a');a.href=base+side+'-'+(i+1)+'.png';a.target='_blank';a.rel='noopener';
+        const img=add(a,'img');img.src=a.href;img.alt=side==='before'?'已接受基线':'受审候选';
+        markImage(img,(review?.delegation?.helpers??[]).flatMap(h=>h.marks??[]).filter(m=>m.id===side+'-'+(i+1)&&m.sha256===v[side].screenshot));
+        add(figure,'figcaption',img.alt+' · '+v[side].revision.slice(0,12));
+      }
+    });
+  }
+  for(const link of version.links)openArtifact(add(paper,'p'),link.label+' ↗',link.url);
+  for(const ref of reportRefs){
+    if(ref.kind==='image'&&/^[a-f0-9-]{36}$/.test(ref.source)&&/^[a-f0-9]{64}$/.test(ref.sha256)){
+      const figure=add(paper,'figure'),img=add(figure,'img');
+      img.src=factoryApi('evidence/'+run.id+'/'+ref.source+'/'+ref.sha256);
+      img.alt=ref.path;img.loading='lazy';add(figure,'figcaption',ref.path);
+    }else if(ref.kind==='text')section(ref.path,ref.excerpt);
+  }
+}
 function showDelivery(panel,task,run,plan,focusAttempt) {
   const ids=plan ? new Set(taskAttemptsForPlan(run,plan,task.attempts).map(attempt=>attempt.id)) : null;
   const versions=taskDeliveries(task).filter(version=>!ids || ids.has(version.actorAttemptId));
@@ -492,7 +658,7 @@ function showDelivery(panel,task,run,plan,focusAttempt) {
   }
   const select=add(add(panel,'label','本 rev 的交付','delivery-select'),'select','');
   for(const version of versions.toReversed()) {
-    add(select,'option','第 '+version.number+' 次 · '+version.status).value=version.number;
+    add(select,'option','第 '+version.number+' 次尝试 · '+(version.review?.reason&&version.review.accepted==null?'缺少核验证据':version.status)).value=version.number;
   }
   select.value=versions.find(version=>version.actorAttemptId===focusAttempt)?.number ??
     versions.findLast(version=>version.report || version.actorError || version.review)?.number ?? versions.at(-1).number;
@@ -524,40 +690,11 @@ function showDelivery(panel,task,run,plan,focusAttempt) {
     }
     const reportPanel=add(body,'section','','delivery-report');
     add(reportPanel,'h4','交付汇总');
-    for(const link of version.links) {
-      openArtifact(add(reportPanel,'p',''),link.label+' · 外部入口',link.url);
-    }
-    for(const ref of version.references) {
-      if(ref.kind==='image' && /^[a-f0-9-]{36}$/.test(ref.source) && /^[a-f0-9]{64}$/.test(ref.sha256)) {
-        const url=factoryApi('evidence/'+run.id+'/'+ref.source+'/'+ref.sha256);
-        const figure=add(reportPanel,'figure','','delivery-figure');
-        const image=add(figure,'img','','delivery-image');
-        image.src=url;
-        image.alt=ref.path;
-        image.loading='lazy';
-        openArtifact(add(figure,'figcaption',''),'打开原图 · '+ref.path,url);
-      } else if(ref.kind==='text') detail(reportPanel,ref.path+(ref.start ? ':'+ref.start+'–'+ref.end : ''),ref.excerpt);
-    }
-    add(reportPanel,'h5',version.actorProvider==='operator' ? '交付报告 · 历史人工交接' : 'Actor 交付');
-    const report=version.report ?? '本轮尚无交付报告。';
-    if(report.length>1500) {
-      const reportGroup=add(reportPanel,'details','');
-      add(reportGroup,'summary','展开完整交付报告');
-      reportText(reportGroup,report);
-    } else reportText(reportPanel,report);
-    add(reportPanel,'h5','Critic 评审');
-    reportText(reportPanel,version.review?.reason ?? '本轮尚无 Critic 结论。');
-    for(const review of version.reviewHistory) detail(body,'本轮较早的 Critic 意见',review.reason);
-    if(version.actorError) detail(body,'执行失败',version.actorError).open=true;
-    if(version.failure) {
-      detail(body,'失败摘要',version.failure.stage+' · '+version.failure.reason).open=true;
-      if(version.actorAttemptId===taskDeliveries(task).at(-1)?.actorAttemptId && (task.postMortem || task.deliveryFailure)) {
-        const review=add(body,'details','');
-        review.dataset.report='postmortem';
-        add(review,'summary','Planner 复盘');
-        reportText(review,failureReport(task,run.id));
-      }
-    }
+    if(version.review?.reason)add(reportPanel,'p','Critic · '+briefText(version.review.reason));
+    add(reportPanel,'p','Actor · '+briefText(version.report??version.actorError??'尚未交付'));
+    if(plan)readTask(reportPanel,'阅读交付报告',run,plan,task,'delivery',version);
+    if(plan&&task.postMortem)readTask(reportPanel,'阅读复盘',run,plan,task,'postmortem');
+
   }
   select.onchange=renderVersion;
   renderVersion();
@@ -610,7 +747,10 @@ function showTask(task, run, {resume=false,artifact}={}) {
   const status=renderTaskStatus(panel,task,activeRun);
   if(status==='blocked') {
     const issue=taskIntervention(task,activeRun);
-    if(issue?.reason || issue?.next) add(panel,'p',issueSummary(issue),'notice');
+    if(issue?.reason || issue?.next) {
+      add(panel,'p',briefText(issueSummary(issue)),'notice');
+      readLink(panel,'阅读阻塞详情',run,{read:'issue',issue:issue.id});
+    }
   } else if(status==='pending' && activeRun?.replanHold) {
     add(panel,'p',activeRun.notice,'muted');
   }
@@ -628,7 +768,8 @@ function showTask(task, run, {resume=false,artifact}={}) {
     const plan=taskPlan;
     let candidate;
     if (featurePane!=='usage') {
-      if(['transport_wait','build_wait'].includes(task.state) && run.state==='executing' && plan===run.plans.at(-1) && !runtime.readOnly) {
+      if(task.evidenceBlock) add(panel,'p',task.evidenceBlock.message,'notice');
+      if(!task.evidenceBlock && task.attempts.at(-1)?.diagnostic?.code!=='verification-unavailable' && ['transport_wait','build_wait'].includes(task.state) && run.state==='executing' && plan===run.plans.at(-1) && !runtime.readOnly) {
         if(task.buildBlock) add(panel,'p',task.buildBlock.message,'notice');
         const last=task.attempts.at(-1);
         const recovery=last?.recovery?.state==='receipt-unknown';
@@ -645,7 +786,8 @@ function showTask(task, run, {resume=false,artifact}={}) {
       if (task.workOrder && plan) {
         const workOrder=add(panel,'section','','delivery-report task-work-order');
         add(workOrder,'h4',task.workOrder.name);
-        reportText(add(workOrder,'div','','rendered-markdown'),task.workOrder.markdown.replace(/^工单：/gm,'任务：'));
+        add(workOrder,'p',briefText(task.instruction));
+        readTask(workOrder,'阅读任务说明',run,plan,task,'task');
       } else {
         detail(panel,'任务',task.instruction);
         detail(panel,'验收标准',task.criteria);
@@ -699,9 +841,12 @@ function showTask(task, run, {resume=false,artifact}={}) {
       const trace=attempt.delegation;
       const log=[trace && '子任务 · '+trace.ticket+' · '+trace.status+(trace.error?' · '+trace.error:''),
         attempt.reason,attempt.diagnostic?.code,attempt.error,attempt.referenceError].filter(Boolean).join('\n');
-      if(log) add(card,'pre',log);
+      if(log||attempt.report){
+        add(card,'p',briefText(log||attempt.report));
+        if(plan)readLink(card,'阅读记录',run,{read:'attempt',plan:plan.rev,task:task.id,attempt:attempt.id});
+      }
       const escalation=task.escalations?.[attempt.phase];
-      if(escalation && escalation.to===attempt.ticket) add(card,'p','模型提档 · '+escalation.from+' → '+escalation.to+' · '+escalation.reason);
+      if(escalation && escalation.to===attempt.ticket) add(card,'p','模型提档 · '+escalation.from+' → '+escalation.to+' · '+briefText(escalation.reason));
       for(const reference of attempt.references ?? []) {
         if(reference.kind==='image') {
           const link=add(card,'a',[reference.path,reference.revision?.slice(0,12)].filter(Boolean).join(' · '));
@@ -710,7 +855,7 @@ function showTask(task, run, {resume=false,artifact}={}) {
           link.rel='noopener';
         } else {
           add(card,'p',reference.path+(reference.start ? ':'+reference.start+'–'+reference.end : ''));
-          if(reference.excerpt) add(card,'pre',reference.excerpt);
+
         }
       }
     }
@@ -871,8 +1016,86 @@ function renderTaskStatus(parent,task,run) {
   return state;
 }
 
+function roleKey(plan,task,phase){return 'record:'+plan.rev+':'+(task?.id??'')+':'+phase;}
+function roleLink(root,run,plan,task,phase,label){
+  if(!hostedDesigners.has(run.designerThreadId)||!plan)return;
+  const link=add(root,'a',label,'role-link');
+  link.href=runLink(run.id)+'&pane=chat&plan='+plan.rev+'&record='+encodeURIComponent(roleKey(plan,task,phase));
+  link.onclick=e=>e.stopPropagation();
+  link.onkeydown=e=>e.stopPropagation();
+  return link;
+}
+function rolesForChat(run,selectedPlan){
+  const items=[],seen=new Set();
+  const record=(plan,task,phase,attempts,pending=false)=>{
+    const c=pending?null:coordinates(run,plan);
+    const name=task?taskTitle(task):'Planner';
+    const id=roleKey(plan,task,phase);
+    const messages=attempts.flatMap(a=>{
+      seen.add(a.id);
+      const pictures=(a.references??[]).filter(ref=>ref.kind==='image').map(ref=>({label:ref.path,hash:ref.sha256,
+        url:factoryApi('evidence/'+run.id+'/'+ref.source+'/'+ref.sha256)}));
+      const appendShots=(b,source,label)=>{
+        if(!b||!source)return;
+        for(const [key,shot] of Object.entries({...b.screenshots,...(b.screenshot?{frame:b.screenshot}:{})})){
+          if(!pictures.some(p=>p.hash===shot.sha256&&p.label===label+key))
+            pictures.push({label:label+key,hash:shot.sha256,url:factoryApi('browser-replay/'+run.id+'/'+source+'/'+(key==='frame'?key:key+'.png'))});
+        }
+      };
+      appendShots(a.browser,a.id,'浏览器截图 · ');
+      for(const r of task?.browserReplays??[]){
+        if(r.actorAttemptId===a.id || (r.actorAttemptId===a.actorAttemptId && Date.parse(r.at)<=Date.parse(a.startedAt)))
+          appendShots(r.browser,r.evidenceId,'历史复验 · ');
+      }
+      const details=(a.delegation?.helpers??[]).map((h,index)=>({
+        pictures:pictures.filter(p=>h.visualSources?.some(s=>s.sha256===p.hash)).map(p=>({...p,marks:h.marks?.filter(m=>m.sha256===p.hash),label:'视觉输入 · '+p.label})),
+        id:a.id+'-'+index,helperIndex:index+1,source:'record',status:h.status,createdAt:h.startedAt,
+        text:h.instruction??h.reason??h.ticket,answer:h.report,error:h.error,model:h.model,effort:h.effort
+      }));
+      const result=phase==='planner'&&a.planVer===plan.rev?[plan.markdown,plan.orchestration?.split(String.fromCharCode(96).repeat(3))[0]].join('\n\n'):a.report??a.reason??a.error;
+      return [{pictures,helpers:details,id:a.id,source:'record',createdAt:a.startedAt,status:a.status,model:a.model,effort:a.effort,
+        text:phase==='planner'?(run.designAmendments?.find(d=>pending?d.id===run.designAmendment?.id:d.target&&c&&d.target.ver===c.ver&&d.target.epoch===c.epoch)?.note??run.design):
+          [task.instruction,task.criteria,phase==='critic'&&a.actorAttemptId?'受审交付 · '+a.actorAttemptId:''].filter(Boolean).join('\n\n'),
+        answer:result??(a.status==='running'?'执行中，等待回执。':'未保留正文。'),
+        error:a.error&&a.error!==result?a.error:undefined}];
+    });
+    items.push({threadId:id,role:phase,title:(pending?'待发布 · ':'')+name+(task?' · '+roleLabels[phase]:''),taskLabel:task?name:null,
+      group:pending?['待发布计划']:['epoch '+c.epoch,'ver '+c.ver,'rev '+c.rev],
+      readOnly:true,status:messages.at(-1)?.status??'pending',messages});
+  };
+  for(const plan of selectedPlan?[selectedPlan]:[]){
+    record(plan,null,'planner',plannerAttemptsForPlan(run,plan));
+    for(const task of plan.tasks){
+      const attempts=taskAttemptsForPlan(run,plan,task.attempts);
+      for(const phase of ['actor','critic'])record(plan,task,phase,attempts.filter(a=>a.phase===phase));
+    }
+  }
+  const pending=(run.plannerAttempts??[]).filter(a=>selectedPlan===run.plans.at(-1)&&!seen.has(a.id)&&a.targetPlanVer>run.plans.length);
+  if(pending.length){record({rev:'pending'},null,'planner',pending,true);items.unshift(items.pop());}
+  return {type:'factory-records',title:instanceName(run),items};
+}
+function sendRoles(frame,run,plan){
+  const payload=rolesForChat(run,plan);
+  payload.grantEnabled=!runtime.readOnly&&!run.archivedAt&&!['superseded','done'].includes(run.state);
+  const pending=payload.items.find(r=>r.threadId==='record:pending::planner');
+  const bar=frame.parentElement?.querySelector('.chat-toolbar');
+  if(bar){
+    bar.querySelector('.pending-planner')?.remove();
+    if(pending){
+      const btn=action(bar,'待发布 · Planner',()=>frame.contentWindow.postMessage({type:'pending-planner'},location.origin));
+      btn.className='pending-planner';
+    }
+  }
+  frame.contentWindow?.postMessage(payload,location.origin);
+}
 function drawGraph(parent, run, plan, usage=false) {
   const scroller = add(parent,'div','','pipeline'+(usage?' usage-pipeline':''));
+  if(!plan) {
+    scroller.classList.add('pipeline-empty');
+    scroller.setAttribute('role','img');
+    scroller.setAttribute('aria-label','等待 Planner 发布任务图');
+    return;
+  }
   const board = add(scroller,'div','','board');
   const canvas = add(board,'canvas','');
   canvas.setAttribute('aria-hidden','true');
@@ -887,10 +1110,24 @@ function drawGraph(parent, run, plan, usage=false) {
     return depth.get(task.id);
   }
   const groups = Map.groupBy(tasks,column);
+  const edges=stageEdges(tasks);
+  // Place siblings with earlier destinations first to reduce crossings within a stage.
+  const positions=new Map();
+  for(const [level,items] of [...groups].sort(([a],[b])=>b-a)){
+    const score=t=>{
+      const targets=edges.filter(e=>e.from===t.id&&depth.get(e.to)===level+1);
+      return targets.length?targets.reduce((sum,e)=>sum+positions.get(e.to),0)/targets.length:Infinity;
+    };
+    items.sort((a,b)=>score(a)-score(b));
+    items.forEach((t,i)=>positions.set(t.id,i));
+  }
+  const jumps=edges.filter(e=>depth.get(e.to)>depth.get(e.from)+1);
+  if(jumps.length)board.style.paddingBottom=(30+12*jumps.length)+'px';
   for (const [,items] of [...groups].sort(([a],[b])=>a-b)) {
     const lane = add(board,'section','','column');
     for (const task of items) {
-      const card = action(lane,'',()=>showTask(task,run));
+      const shell=add(lane,'div','','node-shell');
+      const card = action(shell,'',()=>showTask(task,run));
       card.className='node';
       add(card,'strong',(task.number?'T-'+task.number+' · ':'')+task.title);
       card.dataset.state=renderTaskStatus(card,task,currentPlan ? run : undefined);
@@ -901,13 +1138,17 @@ function drawGraph(parent, run, plan, usage=false) {
         swarmUsage(usageGrid,attempts,'actor',run,{used:redos},undefined,false,plan);
         swarmUsage(usageGrid,attempts,'critic',run,undefined,undefined,false,plan);
       }
+      if(task.id!=='audit' && hostedDesigners.has(run.designerThreadId)){
+        const footer=add(shell,'div','','node-roles');
+        for(const phase of ['actor','critic'])roleLink(footer,run,plan,task,phase,roleLabels[phase]+' ↗');
+      }
       const issue=taskIntervention(task,currentPlan ? run : undefined);
       if(issue) {
         card.dataset.interventionId=issue.id;
-        card.title=issue.next;
+        card.title=issueNext(issue);
       }
       else if(currentPlan && card.dataset.state==='pending' && run.replanHold) card.title=run.notice;
-      else if(task.deps.length) card.title='依赖 '+task.deps.join('、');
+      if(task.deps.length)card.title=[card.title,'全部直接依赖 · '+task.deps.map(id=>byId.get(id)?.number?'T-'+byId.get(id).number:id).join('、')].filter(Boolean).join('\n');
       cards.set(task.id,card);
     }
   }
@@ -925,14 +1166,21 @@ function drawGraph(parent, run, plan, usage=false) {
     ctx.scale(scale,scale);
     ctx.strokeStyle='#8988a9';
     ctx.lineWidth=1.5;
-    for (const task of tasks) for (const id of task.deps) {
+    for(const edge of edges){
+      const id=edge.from,task=byId.get(edge.to);
       const source=cards.get(id).getBoundingClientRect(), target=cards.get(task.id).getBoundingClientRect();
       const x=(source.right-rect.left)/zoom, y=(source.top+source.height/2-rect.top)/zoom;
       const tx=(target.left-rect.left)/zoom, ty=(target.top+target.height/2-rect.top)/zoom;
       const mid=(x+tx)/2;
       ctx.beginPath();
       ctx.moveTo(x,y);
-      ctx.bezierCurveTo(mid,y,mid,ty,tx,ty);
+      const jump=jumps.indexOf(edge);
+      if(jump<0)ctx.bezierCurveTo(mid,y,mid,ty,tx,ty);
+      else {
+        const track=height-16-12*jump;
+        ctx.lineTo(x+12,y);ctx.lineTo(x+12,track);
+        ctx.lineTo(tx-12,track);ctx.lineTo(tx-12,ty);ctx.lineTo(tx,ty);
+      }
       ctx.moveTo(tx-6,ty-4);
       ctx.lineTo(tx,ty);
       ctx.lineTo(tx-6,ty+4);
@@ -941,6 +1189,22 @@ function drawGraph(parent, run, plan, usage=false) {
   });
   enableGraphNavigation(parent.querySelector('.dag-panel-head'),scroller,board,
     run.id+'/'+plan.rev+'/'+(usage?'usage':'progress'));
+}
+
+// Reduce only the drawing. All original dependencies remain authoritative.
+export function stageEdges(tasks){
+  const byId=new Map(tasks.map(t=>[t.id,t])),memo=new Map();
+  function ancestors(id){
+    if(!memo.has(id)){
+      const all=new Set();memo.set(id,all);
+      for(const dep of byId.get(id)?.deps??[]){
+        all.add(dep);for(const parent of ancestors(dep))all.add(parent);
+      }
+    }
+    return memo.get(id);
+  }
+  return tasks.flatMap(t=>t.deps.filter(id=>!t.deps.some(other=>other!==id&&ancestors(other).has(id)))
+    .map(from=>({from,to:t.id})));
 }
 
 export function featureGroups(runs) {
@@ -953,9 +1217,18 @@ export function featureGroups(runs) {
   ];
 }
 
+function issueHeading(issue){
+  return issue.kind==='design'&&['maintenance','recheck'].includes(issue.progress)?'规划受阻':issue.title;
+}
+function issueNext(issue){
+  if(issue.progress==='maintenance')return '维护者核对缺陷报告并修复，随后由 Designer 复验。';
+  if(issue.progress==='recheck')return '由 Designer 核对修复结果后再恢复。';
+  return issue.next;
+}
 const issueProgress={
   open:'尚未交接',sending:'通知已发起 · 送达待核对',delivered:'已通知 Designer · 阻塞仍在',
-  analyzed:'Designer 已分析 · 等待决策',responding:'你的回应已提交 · 回执待核对',
+  maintenance:'已登记维护事项 · 等待修复',owner:'等待主创裁决',recheck:'已部署修复 · 等待复验',
+  replied:'Designer 已回复 · 尚未执行',analyzed:'Designer 已分析 · 等待决策',responding:'你的回应已提交 · 回执待核对',
   responded:'你的回应已送达 · 等待处理',
 };
 
@@ -967,7 +1240,7 @@ function renderIndex(content) {
   });
   const groups = featureGroups([...runs,...children]);
   const overview = add(content,'section','','overview index-heading');
-  add(overview,'h1','工作台');
+  add(overview,'h1','工厂实例');
   const outstanding=groups[0].items.flatMap(run=>(run.interventions ?? []).map(issue=>({run,issue})));
   if(outstanding.length) {
     const inbox=add(content,'section','','panel workbench-inbox');
@@ -978,9 +1251,9 @@ function renderIndex(content) {
       const copy=add(row,'div');
       if(run.designerThreadId) designerSessionTag(copy,run);
       else add(copy,'small',designerName(run),'muted');
-      add(copy,'h3',issue.title);
+      add(copy,'h3',issueHeading(issue));
       if(issue.progress && issue.progress!=='open') add(copy,'strong',issueProgress[issue.progress],'inbox-handoff-message');
-      add(copy,'p',issueSummary(issue));
+      add(copy,'p',briefText(issueSummary(issue)));
       const link=add(row,'a','查看处理办法');
       link.href=runLink(run.id,run.factory?.path)+'#issue-'+issue.id;
     }
@@ -994,13 +1267,14 @@ function renderIndex(content) {
   });
   const table = add(panel,'table','','registry');
   const labels = add(add(table,'thead',''),'tr','');
-  for (const label of ['Designer','版本','状态']) add(labels,'th',label);
+  for (const label of ['工厂实例','版本','状态']) add(labels,'th',label);
   const body = add(table,'tbody','');
   for (const item of groups[listIndex].items) {
     const row=add(body,'tr','');
     const cell=add(row,'td','');
-    const link=add(cell,'a',designerName(item),'designer-link');
-    link.href=runLink(item.id,item.factory?.path);
+    const link=add(cell,'a',instanceName(item),'designer-link');
+    const runUrl=runLink(item.id,item.factory?.path);
+    link.href=runUrl;
     const plan=item.plans?.at(-1);
     const version=item.version ?? (plan && coordinates(item,plan));
     const epoch=version?.epoch ?? (item.designRev==null?null:item.designRev-1);
@@ -1035,6 +1309,12 @@ function designerEpochs(run) {
 
 function renderPlanPicker(header,run,plan,aggregate=false,documentNavigation=false) {
   const pickers=add(header,'div','','dag-versions');
+  pickers.addEventListener('change',()=>{
+    const url=new URL(location.href);
+    url.searchParams.delete('record');
+    if(viewedRev!=null)url.searchParams.set('plan',viewedRev);else url.searchParams.delete('plan');
+    history.replaceState(null,'',url);
+  });
   const control=(key,file)=>{
     if(!documentNavigation) return pickers;
     const group=add(pickers,'div','','document-level');
@@ -1052,7 +1332,7 @@ function renderPlanPicker(header,run,plan,aggregate=false,documentNavigation=fal
     if(epoch.value==='all') viewAll='epoch';
     else {
       selected=epoch.value;
-      history.replaceState(null,'',runLink(selected));
+      history.replaceState(null,'',runLink(selected)+(featurePane==='chat'?'&pane=chat':''));
       viewAll='';
       viewedRev=undefined;
     }
@@ -1089,6 +1369,27 @@ function renderPlanPicker(header,run,plan,aggregate=false,documentNavigation=fal
 function renderGraphHeader(panel,run,plan,aggregate) {
   const header=add(panel,'div','','dag-panel-head');
   add(header,'h2','任务流水线').title='T-n 是跨编排修订保留的任务编号。执行顺序以依赖箭头为准。';
+  if(!runtime.readOnly && (plan??undefined)===run.plans.at(-1)){
+    const paused=run.operatorPause;
+    const btn=action(header,paused?'▶ 继续':'Ⅱ 暂停',async()=>{
+      btn.disabled=true;
+      try{
+        if(paused)await api('resume',{id:run.id,pauseId:paused.id});
+        else await api('pause',{id:run.id,planRev:plan?.rev??0,note:'从任务流水线暂停，保留在途结果'});
+        await refresh(true);
+      }catch(e){showError(e);btn.disabled=false;}
+    });
+    btn.classList.add('dag-toggle');
+    btn.disabled=!paused&&(!['planning','executing'].includes(run.state)||run.steering?.status==='pending');
+    btn.title=paused?'解除暂停，其他阻塞仍需处理':btn.disabled?'当前没有可暂停的派工':'暂停新派工，在途请求继续完成';
+  }
+  if(!aggregate&&hostedDesigners.has(run.designerThreadId)){
+    const waiting=run.plannerInFlight && plan===run.plans.at(-1);
+    const group=add(header,'span','','planner-record');
+    roleLink(group,run,waiting||!plan?{rev:'pending'}:plan,null,'planner','Planner ↗');
+    const attempts=waiting||!plan?run.plannerAttempts.filter(a=>a.targetPlanVer>run.plans.length):plannerAttemptsForPlan(run,plan);
+    add(group,'small',waiting?'编排中':attempts.at(-1)?.status==='finished'?'已发布':attempts.length?'待核对':'待编排');
+  }
   renderPlanPicker(header,run,plan,aggregate);
 }
 
@@ -1167,7 +1468,16 @@ function issueSummary(issue) {
   return issue?.reason || issue?.next;
 }
 
-function inboxTicket(parent,title,status,reason,{severity,next,dispatch,issue}={}) {
+function verificationBrief(review){
+  if(review?.failure?.kind!=='verification_unavailable')return;
+  const criterion=review.failure.criterion??'';
+  if(/runtime[-_ ]readback/i.test(criterion)&&review.browser?.screenshot){
+    return {problem:'已有浏览器截图，但缺少程序实际运行时导出的数据，Critic 无法确认结果。',
+      next:'在原候选中调用导出接口，保存实际返回值，补齐评审要求的画面对照后再复评。'};
+  }
+  return {problem:'现有证据不足，Critic 无法判断交付是否达标。',next:'查看评审列出的缺项，补齐证据后复评原交付。'};
+}
+function inboxTicket(parent,title,status,reason,{severity,next,dispatch,issue,brief}={}) {
   const ticket=add(parent,'article','','inbox-ticket');
   ticket.dataset.severity=severity;
   if(issue) {
@@ -1177,20 +1487,32 @@ function inboxTicket(parent,title,status,reason,{severity,next,dispatch,issue}={
     ticket.classList.toggle('inbox-target',globalThis.location.hash==='#'+ticket.id);
   }
   const header=add(ticket,'div','','inbox-ticket-head');
-  add(header,'strong',({error:'阻塞',warning:'需要处理',info:'等待中'})[severity],'inbox-severity');
-  add(header,'span',status,'inbox-status');
-  add(ticket,'h3',title);
+  add(header,'strong',({error:'阻塞',warning:'需要处理',info:'等待中',success:'已通过'})[severity],'inbox-severity');
+  add(header,'span',({maintenance:'等待工厂修复',recheck:'等待 Designer 复验',owner:'等待主创裁决'})[issue?.progress]??status,'inbox-status');
+  add(ticket,'h3',issue?issueHeading(issue):title);
   if (reason && ['audit','merge'].includes(issue?.kind) && reason===issue.reason) {
     add(ticket,'p',issueSummary(issue),'inbox-reason').title=reason;
-  } else if(reason) add(add(ticket,'p','','inbox-reason'),'strong','问题').after(' '+reason);
+  } else if(reason) add(add(ticket,'p','','inbox-reason'),'strong','问题').after(' '+(brief?.problem??briefText(reason)));
+  if(dispatch?.fix && (!dispatch.disposition || dispatch.fix.at>=dispatch.disposition.at)){
+    add(add(ticket,'p','','inbox-next'),'strong','工厂已修复 · 等待 Designer 复验').after(' · '+dispatch.fix.summary);
+    next='';
+  }else if(dispatch?.disposition){
+    const d=dispatch.disposition;
+    const label={report_defect:'Designer 已报修',investigate:'Designer 意见',escalate:'等待主创裁决',resolve:'已提交处理依据，等待核验'}[d.outcome];
+    if(brief && d.outcome==='investigate'){
+      add(add(ticket,'p','','inbox-next'),'strong','下一步').after(' '+brief.next);
+    }else add(add(ticket,'p','','inbox-next'),'strong',label).after(' · '+briefText(d.note));
+    if(d.evidence)add(add(ticket,'details',''),'summary','复现依据').after(document.createTextNode(d.evidence));
+    if(d.outcome!=='escalate')next='';
+  }
   if(next) add(add(ticket,'p','','inbox-next'),'strong','你可以做什么').after(' '+next);
   if(dispatch?.receipt?.advice) {
     const {analysis,suggestion}=dispatch.receipt.advice;
-    add(add(ticket,'p'),'strong','Designer 分析').after(' '+analysis);
-    add(add(ticket,'p'),'strong','建议').after(' '+suggestion);
+    add(add(ticket,'p'),'strong','Designer 分析').after(' '+briefText(analysis));
+    add(add(ticket,'p'),'strong','建议').after(' '+briefText(suggestion));
   }
 
-  if(issue?.recommendedMessage) {
+  if(issue?.recommendedMessage&&!['maintenance','recheck'].includes(issue.progress)) {
     const recommendation=add(ticket,'details','','inbox-recommendation');
     add(recommendation,'summary','推荐发给 Designer');
     const draft=add(recommendation,'textarea');
@@ -1225,7 +1547,7 @@ function inboxTicket(parent,title,status,reason,{severity,next,dispatch,issue}={
   }
   if(dispatch) {
     const progress=issue?.progress;
-    const message=add(ticket,'p',progress && progress!=='open' ? issueProgress[progress] : '','inbox-handoff-message');
+    const message=add(ticket,'p',dispatch.disposition?'':progress && progress!=='open' ? issueProgress[progress] : '','inbox-handoff-message');
     message.setAttribute('role','status');
     if(!dispatch.receipt && !dispatch.response && !runtime.automaticHandoff) {
       const send=action(ticket,'交给 Designer',async()=>{
@@ -1238,18 +1560,30 @@ function inboxTicket(parent,title,status,reason,{severity,next,dispatch,issue}={
     }
     if(dispatch.receipt?.error) detail(ticket,'查看通知错误',dispatch.receipt.error);
   }
+  if(issue && selectedRun() && (reason||dispatch?.disposition))readLink(ticket,'阅读详情',selectedRun(),{read:'issue',issue:issue.id});
   return ticket;
 }
 
 function designerSessionTag(parent,run) {
   if(!run.designerThreadId) return;
   const link=add(parent,'a','','designer-session-tag');
-  link.href='thread://'+run.designerThreadId+'?hostId=local';
-  link.title='在 Codex 中打开 '+designerName(run);
+  const desktopUrl='thread://'+run.designerThreadId+'?hostId=local';
+  const hosted=hostedDesigners.get(run.designerThreadId);
+  link.href=hosted ? runLink(run.id)+'&pane=chat' : desktopUrl;
+  link.title=(hosted ? '在工作台打开 ' : '在 Codex 中打开 ')+designerName(run);
   add(link,'span',designerName(run));
   add(link,'code',run.designerThreadId);
+
 }
 
+const readCompletions=new Set();
+function completionKey(run,task){
+  const receipt=task.attempts?.findLast(a=>a.phase==='critic'&&a.accepted===true);
+  return 'factory:read:'+JSON.stringify([factoryPrefix,run.id,task.id,receipt?.id??task.attempts?.at(-1)?.id??run.plans.at(-1).rev]);
+}
+function isRead(key){
+  try{return readCompletions.has(key)||localStorage.getItem(key)==='1';}catch{return readCompletions.has(key);}
+}
 function renderInbox(inbox,run,handoff) {
   add(inbox,'h2','待你处理');
   designerSessionTag(inbox,run);
@@ -1258,16 +1592,13 @@ function renderInbox(inbox,run,handoff) {
   if(run.operatorPause) {
     const card=inboxTicket(tickets,'已暂停后续派工','主创暂停',run.operatorPause.note,
       {severity:'warning',next:'已发出的请求仍会记录结果。解除暂停不会跳过其他阻塞。'});
-    if(!runtime.readOnly) action(card,'解除暂停',async()=>{
-      try { await api('resume',{id:run.id,pauseId:run.operatorPause.id}); await refresh(true); }
-      catch(error) {showError(error);}
-    });
+
   }
   if(run.dutyProposal) {
     const proposal=run.dutyProposal;
     const card=inboxTicket(tickets,'代班 '+proposal.minutes/60+' 小时','等待主创确认',
       '可执行终验和合入。提高执行保护或修改设计目标需要另行授权。',{severity:'warning'});
-    const approve=action(card,'在桌面确认代班',async()=>{
+    const approve=action(card,'确认代班',async()=>{
       approve.disabled=true;
       try {
         await api('confirm-duty',proposal);
@@ -1277,15 +1608,22 @@ function renderInbox(inbox,run,handoff) {
     });
   }
   const tasks=run.plans.at(-1)?.tasks ?? [];
-  const taskTitle=task=>(task.number?'T-'+task.number+' · ':'')+task.title;
-  const accepted=tasks.filter(task=>task.id!=='audit' && task.state==='accepted');
+
+  const accepted=tasks.filter(task=>task.id!=='audit' && task.state==='accepted'&&!isRead(completionKey(run,task)));
   if(accepted.length) {
     const reports=add(inbox,'section','','inbox-completions');
     add(reports,'h3','已通过，可抽查');
     for(const task of accepted) {
       const review=taskDeliveries(task).findLast(delivery=>delivery.review?.accepted);
-      const card=inboxTicket(reports,taskTitle(task),'Critic 已通过',undefined,{severity:'info'});
-      action(card,'查看交付',()=>showTask(task,run,{artifact:review ? {kind:'delivery',attemptId:review.actorAttemptId} : undefined}));
+      const card=inboxTicket(reports,taskTitle(task),'Critic 验收',undefined,{severity:'success'});
+      const key=completionKey(run,task);
+      action(card,'标为已读',()=>{
+        readCompletions.add(key);
+        try{localStorage.setItem(key,'1');}catch{}
+        card.remove();
+        if(!reports.querySelector('.inbox-ticket'))reports.remove();
+      }).title='在此浏览器收起本次提醒，交付仍可从任务中查看';
+      if(review)readTask(card,'查看交付',run,run.plans.at(-1),task,'delivery',review);else action(card,'查看任务',()=>showTask(task,run));
     }
   }
   const wakeDispatch=issue=>{
@@ -1294,8 +1632,10 @@ function renderInbox(inbox,run,handoff) {
     const available=runtime.designerSender && run.designerThreadId &&
       (!runtime.readOnly || run.designerThreadId===runtime.designerBridgePreview);
     const response=run.designerInboxReceipts?.findLast(item=>item.interventionId===issue.id && item.response);
-    return receipt || response || available ?
-      {input:{id:run.id,interventionId:issue.id},receipt,response,canSend:available && !runtime.readOnly} : undefined;
+    const disposition=run.standingDecisions?.findLast(d=>d.state==='applied' && d.action==='disposition' && d.interventionId===issue.id);
+    const fix=run.maintenanceFixes?.findLast(f=>f.interventionId===issue.id);
+    return receipt || response || available || disposition || fix ?
+      {input:{id:run.id,interventionId:issue.id},receipt,response,disposition,fix,canSend:available && !runtime.readOnly} : undefined;
   };
   const makeTicket=(title,status,reason,severity,next,lifecycleKind)=>{
     const issue=run.interventions?.find(item=>item.lifecycle && item.kind===lifecycleKind);
@@ -1310,7 +1650,7 @@ function renderInbox(inbox,run,handoff) {
   if(blockers.length && !handoff) {
     for(const issue of blockers) {
       const task=tasks.find(item=>item.id===issue.taskId);
-      const status=[roleLabels[issue.role],({pause:'执行受阻',build:'构建环境受阻',transport:'等待请求重试',verification:'缺少核验证据',design:'等待裁决',capacity:'额度暂停'})[issue.kind]].filter(Boolean).join(' · ');
+      const status=[roleLabels[issue.role],({pause:'执行受阻',build:'构建环境受阻',transport:'等待请求重试',verification:'待补证',design:'等待裁决',capacity:'额度暂停'})[issue.kind]].filter(Boolean).join(' · ');
       const dispatch=wakeDispatch(issue);
       const review=task?.attempts.find(attempt=>attempt.id===issue.attemptId);
       const reviewRecovery=issue.role==='critic' && (issue.reviewRecovery ||
@@ -1319,12 +1659,15 @@ function renderInbox(inbox,run,handoff) {
         ? (issue.reviewRecovery ? '先核对上一次评审是否已经返回。确认重试时，继续评审原候选。' :
           '查看交付和失败回执，再请 Designer 安排 Critic 复评同一个候选。')
         : issue.kind==='design' ? '查看复盘和相关产物，再到 Designer 会话决定重排或修改设计。' : issue.next;
-      const card=inboxTicket(tickets,issue.title,status,issue.reason,{severity:issue.severity,next,dispatch,issue});
+      const card=inboxTicket(tickets,issue.title,status,issue.reason,{severity:issue.severity,next,dispatch,issue,brief:verificationBrief(review)});
       const revision=review?.reviewedRevision ?? issue.reviewRecovery?.candidateRevision;
       if(reviewRecovery && revision) add(card,'p','受审候选 '+revision.slice(0,12),'muted');
       if(!dispatch && !runtime.readOnly && run.designerThreadId) add(card,'p','桌面消息连接未配置。','muted');
-      if(task && issue.evidence) action(card,issue.evidence.kind==='postmortem'?'查看失败复盘':'查看最新交付报告',
-        ()=>showTask(task,run,{artifact:issue.evidence}));
+      if(task && issue.evidence) {
+        const version=taskDeliveries(task).find(v=>v.actorAttemptId===issue.evidence.attemptId);
+        if(issue.evidence.kind==='postmortem')readTask(card,'查看失败复盘',run,run.plans.at(-1),task,'postmortem');
+        else if(version)readTask(card,'查看最新交付报告',run,run.plans.at(-1),task,'delivery',version);
+      }
       if(task) action(card,issue.reviewRecovery?'检查并复评原候选':'查看任务',
         ()=>showTask(task,run,{resume:issue.kind==='pause' && (!reviewRecovery || Boolean(issue.reviewRecovery))}));
       if(!task && issue.kind==='pause' && !runtime.readOnly) action(card,'恢复运行',()=>perform('resume'));
@@ -1332,13 +1675,9 @@ function renderInbox(inbox,run,handoff) {
       const linked=run.events.find((item,index)=>(item.id ?? 'legacy-'+index)===issue.eventId);
       if(linked && linked.message!==issue.reason && linked.message!=='暂停：'+issue.reason) {
         const log=add(card,'p','','inbox-related-event');
-        const link=add(log,'a','查看触发事件');
-        link.href='#run-event-'+issue.eventId;
-        link.onclick=event=>{
-          event.preventDefault();
-          const item=$('run-event-'+issue.eventId);
-          if(item){ item.scrollIntoView({block:'nearest'}); item.focus({preventScroll:true}); }
-        };
+        const link=add(log,'a','查看触发事件','read-link');
+        const origin=logOrigin(run,linked);
+        link.href=runLink(run.id)+'&'+new URLSearchParams({read:'event',event:issue.eventId,...(origin.plan?{plan:origin.plan.rev}:{})});
       }
     }
     return;
@@ -1379,32 +1718,136 @@ function renderInbox(inbox,run,handoff) {
   if(!tickets.children.length) add(tickets,'p','当前无需人工处理。','inbox-empty');
 }
 
+function openGrant(run){
+  if(!run||runtime.readOnly||run.archivedAt||!run.designerThreadId||document.querySelector('.grant-dialog'))return;
+  const box=add(document.body,'dialog','','grant-dialog');
+  const form=add(box,'form');
+  const top=add(form,'div','','grant-row');
+  add(top,'h2','Designer 限时授权');
+  const close=action(top,'关闭',()=>box.close());
+  add(form,'strong',instanceName(run));
+  const row=add(form,'div','','grant-row');
+  function duration(unit,value){
+    const label=add(row,'label'),field=add(label,'input');
+    Object.assign(field,{type:'number',min:'0',step:'1',value:String(value),required:true});
+    label.append(' '+unit);return field;
+  }
+  const hours=duration('小时',10),minutes=duration('分钟',0);
+  const eta=add(form,'p','','muted');
+  const total=()=>hours.valueAsNumber*60+minutes.valueAsNumber;
+  const preview=()=>{
+    const n=total(),end=new Date(Date.now()+n*60000);
+    eta.textContent=Number.isSafeInteger(n)&&n>0&&Number.isFinite(end.getTime())?'预计截止 '+end.toLocaleString('zh-CN',{hour12:false})+' · 从确认时起算':'请填写至少 1 分钟的有效时长';
+  };
+  preview();row.oninput=preview;
+  add(form,'h3','允许的操作');
+  const scopes=[];
+  for(const [key,label] of [['audit','终验与合入'],['design','修改设计目标和成功标准']]){
+    const line=add(form,'label','','grant-choice'),check=add(line,'input');
+    check.type='checkbox';check.value=key;line.append(' '+label);scopes.push(check);
+  }
+  add(form,'p','仅对当前设计生效，切换设计后失效。不会提高费用上限，也不会启动定时代班。','muted');
+  const feedback=add(form,'p','','grant-error');
+  const send=add(form,'button','确认授权','primary');send.type='submit';
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const choices=scopes.filter(x=>x.checked).map(x=>x.value);
+    if(!choices.length||!Number.isSafeInteger(total())||total()<1)return feedback.textContent='请填写有效时长并勾选允许的操作。';
+    if(selectedRun()?.id!==run.id||selectedRun()?.designerThreadId!==run.designerThreadId)return feedback.textContent='绑定已变化，请重新打开。';
+    close.disabled=send.disabled=true;feedback.textContent='正在保存授权…';
+    try{
+      await api('designer-window',{id:run.id,threadId:run.designerThreadId,minutes:total(),scopes:choices});
+      box.close();await refresh(true);
+    }catch(err){feedback.textContent=err.message;close.disabled=send.disabled=false;}
+  };
+  box.oncancel=e=>{if(send.disabled)e.preventDefault();};
+  box.onclose=()=>box.remove();box.showModal();hours.focus();hours.select();
+}
+function updateAuthority(){
+  const slot=$('designer-authority'),run=selectedRun();
+  if(!slot||!run)return;
+  const grant=run.authorityWindow, now=Date.now();
+  const valid=run.designerThreadId&&!run.archivedAt&&!['superseded','done'].includes(run.state);
+  const active=valid&&grant&&grant.threadId===run.designerThreadId&&!grant.revokedAt&&Date.parse(grant.deadline)>now;
+  const duty=run.designerDuty;
+  const timed=(d)=>{
+    const seconds=Math.ceil((Date.parse(d.deadline)-now)/1000);
+    return '剩余 '+Math.floor(seconds/3600)+' 时 '+Math.floor(seconds%3600/60)+' 分 '+seconds%60+' 秒 · 至 '+new Date(d.deadline).toLocaleString('zh-CN',{hour12:false});
+  };
+  const labels={design:'设计与成功标准',audit:'终验与合入',featureLimits:'全局额度（指定范围）'};
+  const text=active?'主创授权 · '+grant.scopes.map(k=>labels[k]??k).join('、')+' · '+timed(grant):
+    '无主创授权'+(grant?.revokedAt?' · 已撤销':grant&&Date.parse(grant.deadline)<=now?' · 已到期':'');
+  const dutyText=valid&&duty?.state==='active'&&Date.parse(duty.deadline)>now?' · 代班中 · '+timed(duty):'';
+  const label=slot.querySelector('span');
+  if(label.textContent!==text+dutyText)label.textContent=text+dutyText;
+  slot.dataset.active=String(Boolean(active));
+  const grantButton=slot.querySelector('.grant-open');
+  if(grantButton)grantButton.hidden=Boolean(active)||!valid||runtime.readOnly;
+  const old=slot.querySelector('button[data-grant]');
+  if(!active||runtime.readOnly||old?.dataset.grant!==grant?.id)old?.remove();
+  if(active&&!runtime.readOnly&&!slot.querySelector('button[data-grant]')){
+    const revoke=action(slot,'撤销授权',async()=>{
+      try{await api('designer-window',{id:run.id,threadId:grant.threadId,revocationId:grant.id});await refresh(true);}
+      catch(error){showError(error);}
+    });
+    revoke.dataset.grant=grant.id;
+  }
+}
 function render() {
   const content = $('content');
-  content.replaceChildren();
   const run = selectedRun();
-  $('crumb').textContent=run ? ' / '+designerName(run) : '';
+  if(run && new URLSearchParams(location.search).has('read') && content.querySelector('.reading-page'))return;
+  const existing=content.querySelector('.hosted-frame');
+  if(featurePane==='chat' && run && existing?.dataset.run===run.id && existing.dataset.title===instanceName(run)){
+    const plan=run.plans.find(p=>p.rev===viewedRev)??run.plans.at(-1);
+    const toolbar=content.querySelector('.chat-toolbar');
+    toolbar.querySelector('.dag-versions')?.remove();
+    renderPlanPicker(toolbar,run,plan);
+    updateAuthority();sendRoles(existing,run,plan);return;
+  }
+  content.replaceChildren();
+  $('crumb').textContent=run ? ' / '+instanceName(run) : '';
   if (!run) return renderIndex(content);
+  const readerQuery=new URLSearchParams(location.search);
+  if(!readerQuery.has('read') && location.hash.startsWith('#run-event-')){
+    readerQuery.set('read','event');readerQuery.set('event',location.hash.slice('#run-event-'.length));
+    window.history.replaceState(null,'',location.pathname+'?'+readerQuery);
+  }
+  if(readerQuery.has('read'))return renderReader(content,run,readerQuery);
   const heading = add(content,'section','','overview');
-  add(heading,'h1',designerName(run));
-  if(run.designerThreadId) designerSessionTag(heading,run);
-  else if(!runtime.readOnly) action(heading,'未关联会话',()=>showDesignerBinding(run)).classList.add('designer-session-empty');
+  const hosted=hostedDesigners.get(run.designerThreadId);
+  const titleRow=add(heading,'div','','instance-heading');
+  add(titleRow,'h1',instanceName(run));
+  if(!runtime.readOnly && run.state!=='superseded')action(titleRow,'改名',()=>{
+    const dialog=$('rename-instance'),field=$('instance-title');
+    field.value=run.instanceName??'';
+    field.placeholder=designerName(run);
+    dialog.querySelector('form').onsubmit=async event=>{
+      event.preventDefault();
+      try{await api('instance-name',{id:run.id,name:field.value});dialog.close();await refresh(true);}
+      catch(e){dialog.querySelector('output').textContent=e.message;}
+    };
+    dialog.querySelector('output').textContent='';
+    dialog.showModal();field.select();
+  });
+  if(run.instanceName && hosted)add(heading,'small','主 Designer · '+designerName(run),'muted');
+  if(run.designerThreadId && !hosted) designerSessionTag(heading,run);
+  else if(!run.designerThreadId && !runtime.readOnly) action(heading,'未关联会话',()=>showDesignerBinding(run)).classList.add('designer-session-empty');
   const headerPlan=run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
   const coordinate=headerPlan ? coordinates(run,headerPlan) : {epoch:run.designRev-1};
   const versionStatus=Object.entries(coordinate).map(([level,value])=>level+' '+value).join(' / ');
   const statusLine=add(heading,'p','','run-state');
   renderFeatureStatus(statusLine,run);
   add(statusLine,'small',' · '+versionStatus);
-  if(run.operatorPause) add(statusLine,'small',' · 主创已暂停派工');
-  else if(!runtime.readOnly && headerPlan===run.plans.at(-1) && ['planning','executing'].includes(run.state) &&
-    run.steering?.status!=='pending') {
-    action(statusLine,'暂停派工',async()=>{
-      const note=window.prompt('暂停后续派工，已发出的请求会正常完成。请填写暂停原因。');
-      if(!note?.trim()) return;
-      try {await api('pause',{id:run.id,planRev:headerPlan?.rev ?? 0,note});await refresh(true);}
-      catch(error) {showError(error);}
-    });
+  if(run.operatorPause) add(statusLine,'small',run.operatorPause.designer?' · Designer 已暂停派工':' · 主创已暂停派工');
+  if(run.designerThreadId){
+    const slot=add(titleRow,'div','','authority-tag');
+    slot.id='designer-authority';add(slot,'span','');
+    slot.title='常驻维护权限与限时主创授权分开计算。';
+    if(hosted&&!runtime.readOnly)action(slot,'限时授权',()=>openGrant(selectedRun())).className='grant-open';
+    updateAuthority();
   }
+
   heading.classList.add('overview');
   const summary=summarizeUsage([run]);
   const meter=add(heading,'div','','budget');
@@ -1436,9 +1879,25 @@ function render() {
   const amount=add(fees,'b',known ? dollars(displayPayable) : '—','budget-amount budget-total');
   amount.title='高档牌价。旧 HTTP 请求缺用量时按输入字节和输出上限估算。人民币按 '+usdCnyReference.date+' ECB 参考汇率折算，1 USD ≈ '+usdCnyReference.rate.toFixed(4)+' CNY。';
   const tabs=add(content,'nav','','switcher feature-panes');
-  for (const [key,label] of [['progress','任务进展'],['documents','版本文档'],['usage','用量统计']]) {
-    const tab=action(tabs,label,()=>{ featurePane=key; if(key!=='usage') viewAll=''; render(); });
+  for (const [key,label] of [['progress','任务进展'],...(hosted?[['chat','会话']]:[]),['documents','版本文档'],['usage','用量统计']]) {
+    const tab=action(tabs,label,()=>{ featurePane=key;
+      const url=new URL(location.href);
+      url.searchParams.delete('record');
+      if(key==='chat') url.searchParams.set('pane','chat');else url.searchParams.delete('pane');
+      window.history.replaceState(null,'',url);
+      if(key!=='usage') viewAll=''; render(); });
     tab.setAttribute('aria-pressed',String(featurePane===key));
+  }
+  if(featurePane==='chat' && hosted){
+    const toolbar=add(content,'div','','dag-panel-head chat-toolbar');
+    add(toolbar,'h2','执行会话');
+    renderPlanPicker(toolbar,run,headerPlan);
+    const frame=add(content,'iframe','','hosted-frame');
+    frame.onload=()=>sendRoles(frame,run,run.plans.find(p=>p.rev===viewedRev)??run.plans.at(-1));
+    frame.dataset.run=run.id;frame.dataset.title=instanceName(run);
+    frame.title='Designer 会话';
+    frame.src=chatLink(hosted.id)+'&embedded=1&record='+encodeURIComponent(new URL(location.href).searchParams.get('record')??'');
+    return;
   }
   const usagePlan=headerPlan;
   if(featurePane==='documents') {
@@ -1448,6 +1907,21 @@ function render() {
   if(featurePane==='usage') {
     const panel=add(content,'section','','panel graph-panel usage-graph'+(viewAll?' usage-all':''));
     renderGraphHeader(panel,run,usagePlan,true);
+    if(run.featureMeter){
+      const meter=run.featureMeter;
+      const bar=add(panel,'div','','feature-meter');
+      for(const [key,label,format] of [['seconds','全部版本 · 墙钟',v=>(v/3600).toFixed(2)+' h'],['tokens','Token',tokenNumber],
+          ['costMicros','额外费用',dollarsMicros],['concurrency','并发智能体',tokenNumber]]){
+        const row=add(bar,'div','');
+        const limit=meter.limits[key];
+        add(row,'span',label+' '+format(meter[key])+(limit?' / '+format(limit):''));
+        const held=key==='tokens'?meter.heldTokens:key==='costMicros'?meter.heldCost:0;
+        if(held) add(row,'small','另有 '+format(held)+' 预留待核对','muted');
+        const progress=add(row,'progress','');
+        progress.max=limit||1;progress.value=limit?Math.min(meter[key],limit):0;
+        progress.setAttribute('aria-label',label);
+      }
+    }
     if(viewAll) {
       const aggregate=add(panel,'div','','usage-aggregates');
       const scopes=viewAll==='epoch' ? designerEpochs(run) : viewAll==='ver' ? [run] :
@@ -1457,7 +1931,7 @@ function render() {
     }
     const side=add(content,'aside','','inspector usage-inspector');
     if(!usagePlan) {
-      add(panel,'p','尚未生成 DAG。','muted');
+      drawGraph(panel,run,null,true);
       renderUsageSummaries(side,[run]);
       return;
     }
@@ -1482,7 +1956,7 @@ function render() {
   }
 
   const plan = run.plans.find(item=>item.rev===viewedRev) ?? run.plans.at(-1);
-  if (plan) {
+  {
     const panel = add(content,'section','','panel');
     panel.classList.add('graph-panel');
     renderGraphHeader(panel,run,plan,false);
@@ -1500,9 +1974,26 @@ function render() {
     ticket.tabIndex=-1;
     const header=add(ticket,'div','','event-ticket-head');
     add(header,'strong',({error:'执行异常',warning:'需要留意',success:'进展',info:'运行记录'})[severity]);
-    if(event.taskId || event.role) add(header,'span',[event.taskId,roleLabels[event.role]].filter(Boolean).join(' · '));
+    const {version,plan:source,task,role}=logOrigin(run,event);
+    add(header,'span',version);
+    if(task||event.taskId)add(header,'strong',task?.number?'T-'+task.number:event.taskId??task.id).title=task?.title??'';
+    if(!roleLabels[role] || !(task||role==='planner') || !roleLink(header,run,source,task,role,roleLabels[role]))
+      add(header,'span',roleLabels[role]??role);
     renderEventTime(header,event.at);
-    add(ticket,'p',event.message);
+    const original=String(event.message??'');
+    const prefix=(task?.id??event.taskId)+' · ';
+    const message=((task||event.taskId) && original.startsWith(prefix)?original.slice(prefix.length):original).trim();
+    const compact=message.replace(/\s+/g,' ');
+    const brief=compact.startsWith('核验条件不足：') && compact.length>65
+      ? '核验条件不足，Critic 未能完成验收。'
+      : compact.split(/(?<=。|！|？)\s*/)[0] || compact;
+    if(brief===message && message.length<=40){
+      add(ticket,'p',message);
+      continue;
+    }
+    add(ticket,'p',briefText(brief));
+    readLink(ticket,'阅读日志',run,{read:'event',event:event.id??'legacy-'+index});
+
   }
 }
 
@@ -1590,6 +2081,24 @@ function showAudit(run) {
   add(panel,'p',run.candidate ? '确认已复验这个提交，并按设计成功标准作出验收决定。' : '核对报告及证据后记录验收结果。');
   if (run.candidate) add(panel,'pre',run.candidate.revision);
   const form=add(panel,'form','');
+  const original=add(form,'details','');
+  add(original,'summary','原始设计 · design.md');
+  reportText(original,run.design,factoryApi('artifact/'+run.id+'/design.md'));
+  const findings={};
+  const tasks=run.plans.at(-1).tasks;
+  for(const criterion of (run.criteria?.length?run.criteria:[{text:'原设计与实际交付'}])){
+    const section=add(form,'section','','version-document-section');
+    add(section,'h3',[criterion.id,criterion.text].filter(Boolean).join(' · '));
+    for(const t of tasks.filter(t=>!criterion.id||t.covers?.includes(criterion.id))){
+      const summary=add(section,'details','');
+      add(summary,'summary','T-'+t.number+' · '+t.title);
+      add(summary,'p',t.proof??t.criteria);
+      reportText(summary,t.report||'无报告');
+      add(summary,'p',t.attempts.findLast(a=>a.phase==='critic')?.reason??'无评审结论');
+      if(t.candidateArtifact) add(summary,'code',t.candidateArtifact.revision);
+    }
+    if(criterion.id) findings[criterion.id]=add(add(section,'label','该项通过依据'),'textarea','');
+  }
   const label=add(form,'label','验收说明');
   const note=add(label,'textarea','');
   note.required=true;
@@ -1597,7 +2106,7 @@ function showAudit(run) {
   for (const [accepted,label] of [[true,run.candidate && run.lifecycle ? '通过验收并合入' : '通过验收'],[false,'退回设计']]) {
     action(form,label,async()=>{
       try {
-        await api('audit',{id:run.id,planRev:run.plans.at(-1).rev,accepted,note:note.value,revision:run.candidate?.revision,mergeAuthorized:accepted && Boolean(run.candidate && run.lifecycle)});
+        await api('audit',{id:run.id,findings:Object.fromEntries(Object.entries(findings).map(([k,v])=>[k,v.value])),planRev:run.plans.at(-1).rev,accepted,note:note.value,revision:run.candidate?.revision,mergeAuthorized:accepted && Boolean(run.candidate && run.lifecycle)});
         $('detail').close();
         await refresh(true);
       } catch(error) { modalError(message,error); }
@@ -1619,7 +2128,7 @@ async function showSubmission(run) {
   $('submissionDesignerId').readOnly=Boolean(factoryPrefix) || Boolean(run);
   $('submissionDesignerId').value=run?.designerThreadId ?? factoryPrefix.split('/').at(-1);
   $('design').value=run?.design ?? '';
-  $('design').placeholder='## 目标\n\n## 动机\n\n## 成功标准\n\n## 范围与约束\n\n## 候选方案';
+  $('design').placeholder='## 目标\n\n## 动机\n\n## 成功标准\n- SC-1 可核验的目标和通过条件\n\n## 范围与约束\n\n## 候选方案';
   $('designFile').value='';
   $('evidence').value=run?.evidence ?? '';
   $('submitError').textContent='';
@@ -1775,12 +2284,29 @@ function renderAdvancedLimits(parent) {
   }
 }
 
+let savedVision,visualOptions=[];
 function renderDispatch(policy) {
   const fields = $('dispatchFields');
   fields.replaceChildren();
   const protection=$('executionSettings');
   protection.replaceChildren();
   taskTokenBudget=policy.taskTokenBudget ?? 0;
+  $('visualRoute').replaceChildren();
+  savedVision=policy.visionModel??'inherit';
+  visualOptions=policy.visualOptions??[];
+  const visual=add($('visualRoute'),'div','','visual-route');
+  const caption=add(visual,'label','视觉模型');
+  const choice=add(caption,'select');choice.id='visionModel';
+  if(policy.visionModel===undefined)add(choice,'option','沿用启动配置').value='inherit';
+  add(choice,'option','关闭').value='';
+  for(const {model,provider,available,effort,value} of policy.visualOptions??[]){
+    add(choice,'option',providerName(provider)+' · '+model+(effort?' · '+effort:'')+(available?'':'（未连接）')).value=value??model;
+  }
+  if(!Array.from(choice.options).some(o=>o.value===savedVision))add(choice,'option',savedVision+'（目录不可用）').value=savedVision;
+  choice.value=savedVision;
+  choice.onchange=syncLadderActions;
+  syncLadderActions();
+  add(visual,'small','需要看图时，将登记的截图发给所选服务商。用量计入发起角色，通用模型梯度保持不变。');
   add(protection,'h3','执行保护');
   const protectionRows=usageTable(protection,['角色','时间限制','轮次限制','Token 限制','费用限制','返工限制','并发智能体上限']);
   const numeric=(parent,label,value,min,unit,step='1')=>{
@@ -1791,6 +2317,16 @@ function renderDispatch(policy) {
     if (unit) add(line,'span',unit);
     return input;
   };
+  const all=add(protectionRows,'tr','');
+  add(all,'th','整个功能（所有版本）');
+  const limits=policy.feature??{};
+  const hours=numeric(add(all,'td',''),'整个功能 时间限制',(limits.seconds??0)/3600,0,'小时','any');
+  add(all,'td','—');
+  const totalTokens=numeric(add(all,'td',''),'整个功能 Token 限制',(limits.tokens??0)/1e6,0,'百万个','any');
+  const totalFee=numeric(add(all,'td',''),'整个功能 费用限制',(limits.costMicros??0)/1e6,0,'USD','any');
+  add(all,'td','—');
+  const totalAgents=numeric(add(all,'td',''),'整个功能 并发智能体上限',limits.concurrency??0,0,'个');
+  add(protection,'p','整个功能从首次提交设计起计时，包含暂停和等待验收。换版本不会清零。费用只计额外 API 支出。此行填 0 关闭对应限制。','muted');
   let redoes,plannerRedoes;
   const roles = Object.entries(policy.roles).map(([phase, role]) => {
     const group = add(fields,'fieldset','');
@@ -1843,7 +2379,10 @@ function renderDispatch(policy) {
     const message=$('dispatchMessage');
     try {
       const saved=await api('dispatch',{
+
         roles:Object.fromEntries(roles.map(([phase,read])=>[phase,read()])),
+        feature:{seconds:Math.round(hours.valueAsNumber*3600),tokens:Math.round(totalTokens.valueAsNumber*1e6),
+          costMicros:Math.round(totalFee.valueAsNumber*1e6),concurrency:totalAgents.valueAsNumber},
         maxRedoes:Number(redoes.value),plannerRevisions:Number(plannerRedoes.value),
       });
       taskTokenBudget=saved.taskTokenBudget;
@@ -1861,7 +2400,7 @@ function reorderTicket(index,target) {
 }
 
 function syncLadderActions() {
-  const dirty=JSON.stringify(ladderDraft)!==JSON.stringify(ticketOrder);
+  const dirty=JSON.stringify(ladderDraft)!==JSON.stringify(ticketOrder)||($('visionModel')&&$('visionModel').value!==savedVision);
   const saving=$('saveLadder').getAttribute('aria-busy')==='true';
   $('saveLadder').disabled=saving || !dirty;
   $('discardLadder').disabled=saving || !dirty;
@@ -1875,11 +2414,18 @@ async function saveLadder() {
   button.textContent='正在保存…';
   syncLadderActions();
   try {
-    ticketOrder=await api('ladder-save',{order:ladderDraft,previous:ticketOrder});
+    const selectedVision=$('visionModel')?.value;
+    const ladderChanged=JSON.stringify(ladderDraft)!==JSON.stringify(ticketOrder);
+    if(ladderChanged)ticketOrder=await api('ladder-save',{order:ladderDraft,previous:ticketOrder});
+    if(selectedVision!==undefined&&selectedVision!==savedVision){
+      try{await api('dispatch',{visionModel:selectedVision});}
+      catch(e){throw Error((ladderChanged?'通用梯度已保存。':'')+'视觉模型未保存：'+e.message)}
+      savedVision=selectedVision;
+    }
     ladderDraft=[...ticketOrder];
     renderTickets();
     renderDispatch(await api('dispatch'));
-    $('ladderStatus').textContent='梯度已保存，全局路由已按档位更新。';
+    $('ladderStatus').textContent=ladderChanged?'梯度已保存，全局路由已按档位更新。':'视觉模型已保存，通用梯度未改变。';
   } catch(error) { modalError($('ladderStatus'),error); }
   finally {
     button.removeAttribute('aria-busy');
@@ -1934,6 +2480,8 @@ function openLadderPool() {
       add(effort,'option',effortLabel(ticket)).value=ticket.id;
     }
     effortField.hidden=!selectedModel;
+    useVisual.hidden=!visualOptions.some(v=>v.provider===provider.value&&v.model===selectedModel?.model);
+    submit.textContent='加入通用梯度';
     effort.disabled=effort.options.length<2;
     submit.disabled=checkingEffort || !effort.value;
   };
@@ -1944,6 +2492,12 @@ function openLadderPool() {
     try {
       const {pricing,...models}=await api('model-catalog-refresh',{provider:selected});
       catalog=models;
+      const choice=$('visionModel');
+      visualOptions=(await api('dispatch')).visualOptions??[];
+      for(const v of visualOptions){
+        const value=v.value??v.model;
+        if(!Array.from(choice.options).some(o=>o.value===value))add(choice,'option',providerName(v.provider)+' · '+v.model+(v.effort?' · '+v.effort:'')).value=value;
+      }
       if(pricing) applyPricing(pricing);
       renderPool();
       const count=catalog.tickets.filter(item=>item.provider===selected && item.discovered && !ticketOrder.includes(item.id)).length;
@@ -1986,6 +2540,17 @@ function openLadderPool() {
     } catch(error) { modalError($('ladderStatus'),error); }
     finally { checkingEffort=false;submit.disabled=!effort.value; }
   });
+  const useVisual=action(pool,'设为视觉模型',()=>{
+    if(!selectedModel)return;
+    const level=catalog.tickets.find(t=>t.id===effort.value)?.effort;
+    const chosen=visualOptions.find(v=>v.provider===provider.value&&v.model===selectedModel.model&&(!v.effort||v.effort===level));
+    if(!chosen){$('ladderStatus').textContent='所选档位未声明看图能力。';return}
+    $('visionModel').value=chosen.value??chosen.model;
+    syncLadderActions();
+    $('ladderStatus').textContent=savedVision===$('visionModel').value?'已是当前视觉模型。':'已选择视觉模型，点击「保存梯度」生效。';
+  });
+  const destinations=add(pool,'div','','ticket-moves');
+  destinations.append(submit,useVisual);
   function showChoices(open) {
     choices.hidden=!open;
     model.setAttribute('aria-expanded',String(open));
@@ -2182,6 +2747,7 @@ if (typeof document !== 'undefined') {
   $('addLadderTicket').onclick=openLadderPool;
   $('saveLadder').onclick=saveLadder;
   $('discardLadder').onclick=()=>{
+    if($('visionModel'))$('visionModel').value=savedVision;
     ladderDraft=[...ticketOrder];
     $('ladderStatus').textContent='';
     renderTickets();
@@ -2201,6 +2767,7 @@ if (typeof document !== 'undefined') {
   };
   for (const button of document.querySelectorAll('[data-close]')) button.onclick=()=>$(button.dataset.close).close();
   setInterval(()=>{
+    updateAuthority();
     for (const number of document.querySelectorAll('[data-wall-start]')) {
       const seconds=Math.max(0,(Date.now()-Date.parse(number.dataset.wallStart))/1000);
       const limit=Number(number.dataset.wallLimit);
