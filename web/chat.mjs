@@ -267,7 +267,7 @@ async function loadList() {
     const base=thread?.startsWith('record:')?designerId:thread;
     const current=all.find(s=>s.threadId===base||s.boundThreadId===base);
     discussionRunId=current?.runId??current?.discussionRunId;
-    const sessions=discussionRunId?all.filter(s=>s.runId===discussionRunId||s.discussionRunId===discussionRunId):all;
+    const sessions=current?.designing?[current]:discussionRunId?all.filter(s=>s.runId===discussionRunId||s.discussionRunId===discussionRunId):all;
     sessions.sort((a,b)=>Number(b.role==='Designer')-Number(a.role==='Designer'));
     const direct=sessions.find(s=>s.runId && (s.threadId===thread || s.boundThreadId===thread));
     if(direct && window.self===window.top){
@@ -343,6 +343,9 @@ function renderMessage(message, tasks, role, scope) {
     const answer = add(item, 'section', null, 'chat-answer');
     add(answer, 'h3', message.source==='factory' && !message.action ? 'Designer 建议 · 未执行操作' : message.helperIndex?'回传结果':roleLabel(role) || '回复');
     if(message.model&&!message.helperIndex)add(answer,'small',[message.model,message.effort].filter(Boolean).join(' · '),'muted');
+    if(message.upgrade)add(answer,'small','本次从 '+message.upgrade.model+' · '+message.upgrade.effort+' 提档 · '+message.upgrade.reason,'muted');
+    const counts=[message.upgrade?.usage,message.usage].map(u=>u?.totalTokens).filter(Number.isFinite);
+    if(counts.length)add(answer,'small',counts.join(' + ')+' Token'+(message.upgrade&&counts.length<2?'（仅一轮有记录）':''),'muted');
     if(message.source==='record' && message.answer.length>500){
       const body=add(answer,'details');
       add(body,'summary',message.answer.replace(/\s+/g,' ').slice(0,115)+'…');
@@ -374,19 +377,20 @@ function renderMessage(message, tasks, role, scope) {
 }
 
 let changingModel=false;
-$('session-model').onchange=async e=>{
+$('session-ceiling').onchange=$('session-model').onchange=async e=>{
   const select=e.target, id=thread;
-  changingModel=select.disabled=true;
+  const ceiling=select.id==='session-ceiling'?select.value:'';
+  changingModel=$('session-model').disabled=$('session-ceiling').disabled=true;
   try {
-    const saved=await request(endpoint(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({modelTicket:select.value})});
-    if(thread===id)postStatus('下一条消息使用 '+saved.model+' · '+saved.effort+'，已发送的消息不变');
+    const saved=await request(endpoint(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({modelTicket:$('session-model').value,ceilingTicket:ceiling})});
+    if(thread===id)postStatus((ceiling?'允许按问题提档，默认使用 ':'已固定为 ')+saved.model+' · '+saved.effort+'，已发送的消息不变');
   }catch(error){if(thread===id)postStatus(error.message);}
-  finally{changingModel=select.disabled=false;renderKey='';void loadDetail();}
+  finally{changingModel=$('session-model').disabled=$('session-ceiling').disabled=false;renderKey='';void loadDetail();}
 };
 function renderThread(data) {
   if(data.role==='Designer'&&instanceTitle)data={...data,title:instanceTitle};
   const pick=$('session-model');
-  if(!changingModel && document.activeElement!==pick){
+  if(!changingModel && document.activeElement!==pick && document.activeElement!==$('session-ceiling')){
     const choices=data.choices??[];
     $('model-control').hidden=!choices.length;
     if(pick.dataset.options!==JSON.stringify(choices)){
@@ -394,6 +398,13 @@ function renderThread(data) {
       pick.dataset.options=JSON.stringify(choices);
     }
     pick.value=choices.find(t=>t.model===data.model&&t.effort===data.effort)?.id??'';
+    const cap=$('session-ceiling');
+    const order=data.sessionOrder??[];
+    const allowed=order.slice(0,Math.max(0,order.indexOf(pick.value))).map(id=>choices.find(t=>t.id===id)).filter(Boolean);
+    cap.replaceChildren(new Option('固定使用默认模型',''),...allowed.map(t=>new Option(t.model+' · '+t.effort,t.id)));
+    cap.value=allowed.find(t=>t.id===data.ceiling&&t.model===data.ceilingModel&&t.effort===data.ceilingEffort)?.id??'';
+    cap.disabled=!allowed.length;
+    pick.title='手动切换后固定使用该模型，可重新选择最高档位开启自主提档';
   }
   const key = JSON.stringify(data);
   if (renderKey === key) return;
@@ -442,7 +453,9 @@ function renderThread(data) {
   $('empty').hidden = messages.length > 0;
   $('empty').textContent = data.readOnly?'此版本尚无该角色的执行记录。':'这场会话还没有消息。';
   $('compose').hidden = !!data.readOnly;
-  $('session-scope').textContent=data.readOnly?'只读 · 根据实际派工与回执展示，未保存的原始对话无法还原。':'可讨论和查阅任务。自动处置会单独标明执行结果。';
+  $('new-discussion').hidden=!!data.designing;
+  $('task').parentElement.querySelector('label[for=task]').hidden=$('task').hidden=!!data.designing;
+  $('session-scope').textContent=data.designing?'先讨论目标和成功标准。请 Designer 写好 design.md 后，点击「提交设计」开始规划。':data.readOnly?'只读 · 根据实际派工与回执展示，未保存的原始对话无法还原。':'可讨论和查阅任务。自动处置会单独标明执行结果。';
   $('send').disabled = Boolean(sending) || !$('draft').value.trim();
   viewer.scrollTop = follow ? viewer.scrollHeight : scroll;
 }

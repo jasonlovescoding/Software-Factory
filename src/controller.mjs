@@ -991,6 +991,23 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   }
 
   function recordCandidateDelivery(run,plan,task,attempt,executor,checkout,output,expiresAt) {
+    const lastReview=task.attempts.findLast(a=>a.phase==='critic');
+    const noChanges=output.edits===undefined||Array.isArray(output.edits)&&output.edits.length===0;
+    const allowReport=lastReview&&(lastReview.failure?.actorRemedy?.kind==='report'||task.reportRepair===lastReview.id);
+    if(output.reuseRevision!==undefined || noChanges && allowReport){
+      const artifact=reviewedCandidate(run,plan,task);
+      const review=lastReview;
+      if(!noChanges || (output.reuseRevision!==undefined && output.reuseRevision!==checkout.head) || artifact.revision!==checkout.head ||
+         review?.reviewedRevision!==checkout.head || review.actorAttemptId!==artifact.attemptId ||
+         !allowReport)
+        throw Error('报告修订必须绑定原评审和未改动的候选，不能混入编辑');
+      executor.evidence(task.checkout??run.candidateBase,artifact);
+      attempt.revision=artifact.revision;
+      attempt.reusesActorAttempt=artifact.attemptId;
+      task.candidateArtifact={...artifact,attemptId:attempt.id};
+      event(run,task.id+' · Actor 修订报告，沿用候选 '+artifact.revision.slice(0,12),{taskId:task.id,attemptId:attempt.id,role:'actor'});
+      return;
+    }
     const result=executor.apply(checkout,output.edits,task.id,{expiresAt});
     const artifact={...result,runId:run.id,designRev:run.designRev,planRev:plan.rev,taskId:task.id,attemptId:attempt.id};
     task.candidateArtifact=artifact;
@@ -1264,8 +1281,11 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
   function activateRejectedCandidateReplan(run) {
     const checkpoint=run.designAmendment?.status==='planning' && run.designAmendment.rejectedCandidate;
     if(!checkpoint) return;
-    if(run.designerDuty?.id!==checkpoint.dutyId || run.designerDuty.state!=='active' ||
-        !(Date.parse(run.designerDuty.deadline)>Date.now()) ||
+    const authorized=checkpoint.standingId ? run.standingDecisions?.some(d=>d.requestId===checkpoint.standingId &&
+      d.state==='applied' && d.action==='plan' && d.threadId===run.designerThreadId && d.attemptId===checkpoint.criticAttemptId &&
+      d.taskId===checkpoint.taskId && d.planRev===checkpoint.sourcePlan) :
+      run.designerDuty?.id===checkpoint.dutyId && run.designerDuty?.state==='active' && Date.parse(run.designerDuty.deadline)>Date.now();
+    if(!authorized ||
         run.candidateHead!==checkpoint.rejectedRevision || run.acceptedCandidateHead!==checkpoint.acceptedRevision) {
       throw new Error('候选重排授权或 Git 检查点已变化');
     }
@@ -1501,6 +1521,15 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           const scope=candidateTaskScopes.get(task.id);
           if(scope) taskExecutor=taskExecutor.scoped(scope.files,scope.anchorBytes);
           checkout=taskExecutor.input(task.checkout ?? start.candidateBase,head);
+          const review=task.attempts.findLast(a=>a.phase==='critic');
+          if(review?.reviewedRevision===head && (review.failure?.actorRemedy?.kind==='report'||task.reportRepair===review.id)){
+            const comparison=start.plans.flatMap(p=>p.tasks).flatMap(t=>t.attempts).filter(a=>a.phase==='critic'&&
+              a.browser?.revision && a.browser.revision!==head && task.instruction.includes(a.browser.revision));
+            context.reportRepair={revision:head,report:task.report,reviewId:review.id,
+              measurements:[review,...comparison].filter(a=>a.browser?.revision===a.reviewedRevision&&a.browser).map(a=>({
+                revision:a.reviewedRevision,attemptId:a.id,receipt:a.browser.receiptSha256,
+                observations:a.browser.observations?.map(({query,current})=>({query,values:current?.values,receipt:current?.receiptSha256}))}))};
+          }
           context.candidate={editable:checkout.editable,head:checkout.head,editMode:taskExecutor.editMode,anchorBytes:taskExecutor.anchorLimit};
         } else if(task.output!=='report') {
           const artifact=reviewedCandidate(start,plan,task);
@@ -1711,7 +1740,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           const remedy=output.failure.actorRemedy;
           const instruction=typeof remedy?.instruction==='string' ? remedy.instruction.trim() : '';
           const editPaths=candidateTaskScopes.get(currentTask.id)?.files ?? candidateExecutor?.files ?? [];
-          const actionable=currentTask.output==='report' ? remedy?.kind==='report' :
+          const actionable=remedy?.kind==='report' || currentTask.output!=='report' &&
             remedy?.kind==='edit' && editPaths.includes(remedy.path);
           if(!failure || !actionable || !instruction || output.accepted!==false) {
             attempt.originalFailure=output.failure;
@@ -2901,7 +2930,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         if(run.authorityWindow?.id!==revocationId) throw Error('授权已变化');
         run.authorityWindow.revokedAt=new Date(now).toISOString();
       }else{
-        if(!Array.isArray(scopes)||!scopes.length||scopes.some(s=>!['design','audit','featureLimits'].includes(s))||
+        if(!Array.isArray(scopes)||scopes.some(s=>!['design','audit','featureLimits'].includes(s))||
             !Number.isSafeInteger(minutes)||minutes<1||!Number.isFinite(new Date(now+minutes*60000).getTime())) throw Error('请明确授权范围与有效分钟数');
         const caps={};
         if(scopes.includes('featureLimits')){
@@ -2968,6 +2997,19 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         } else if(['comment','modify','escalate'].includes(action)){
           this.submitTaskFeedback({...key,note,action:action==='modify'?'modification':action==='escalate'?'escalation':action},
             {messageId:proof.messageId,action,taskId,planRev});
+        } else if(action==='execute'&&input.reportRepair===true){
+          const review=task?.attempts.at(-1),failure=review?.originalFailure;
+          if(run.state!=='executing'||run.steering?.status==='pending'||task?.state!=='transport_wait'||task.redoes>=run.maxRedoes||
+            !run.interventions.some(i=>i.kind==='verification'&&i.id===input.interventionId&&i.attemptId===attemptId&&i.taskId===taskId)||
+            review?.phase!=='critic'||review.status!=='finished'||review.id!==attemptId||review.diagnostic?.code!=='verification-unavailable'||
+            failure?.kind!=='evidence_missing'||failure.actorRemedy?.kind!=='report'||!failure.actorRemedy.instruction?.trim()||
+            reviewedCandidate(run,plan,task).revision!==review.reviewedRevision||actorCandidateHead(run,task)!==review.reviewedRevision||
+            review.actorAttemptId!==task.candidateArtifact.attemptId)throw Error('原评审或可修订候选已变化');
+          task.reportRepair=review.id;
+          task.feedback=review.reason+'\n修正要求：'+failure.actorRemedy.instruction+'\nDesigner：'+note;
+          task.redoes++;task.state='ready';delete task.infrastructureRetry;
+          event(run,task.id+' · Designer 交还 Actor 修订报告',{kind:'rework',taskId,attemptId,role:'actor'});
+          save(run);
         } else if(action==='execute'){
           if(task?.evidenceBlock || task?.attempts.at(-1)?.diagnostic?.code==='verification-unavailable'){
             if(!input.supplement?.length&&!input.imageIds?.length) throw Error('须提交新证据');
@@ -2994,8 +3036,22 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
           const repair=!plan&&run.maintenanceFixes?.findLast(f=>f.release===input.release&&f.interventionId===input.interventionId&&
             f.browserProfile&&f.browserProfile===run.browserProfile&&f.candidateHead===run.candidateHead);
           if(!plan&&(!repair||!run.interventions.some(i=>i.kind==='design'&&i.id===input.interventionId)))throw Error('缺少首版规划修复记录');
-          if(input.requireCandidateStart && !repair && !run.interventions.some(i=>i.id===input.interventionId&&i.attemptId===attemptId&&i.taskId===taskId&&i.kind==='verification'))throw Error('阻塞已变化');
-          this.submitDesignerAmendment(id,{expectedPlanRev:planRev,designerThreadId:proof.threadId,note:repair?repair.summary+'\n'+note:note,requireCandidateStart:!!repair||input.requireCandidateStart===true},undefined,repair);
+          const installed=plan && input.release && run.state==='needs_design' && run.maintenanceFixes?.findLast(f=>
+            f.release===input.release && f.interventionId===input.interventionId && f.planRev===planRev && f.taskId===taskId &&
+            f.attemptId===attemptId && f.candidateHead===run.candidateHead && f.designerThreadId===proof.threadId &&
+            run.interventions.some(i=>i.id===f.interventionId&&i.kind==='design'&&i.taskId===taskId&&i.attemptId===attemptId) &&
+            run.standingDecisions.some(d=>d.requestId===f.reportId&&d.outcome==='report_defect'&&d.state==='applied'));
+          const auto=plan && input.recoveryWindow && input.recoveryWindow===grant?.id && !grant.revokedAt &&
+            grant.threadId===proof.threadId && Date.parse(grant.startedAt)<=Date.now() && Date.parse(grant.deadline)>Date.now() &&
+            run.state==='needs_design' && run.candidateHead!==run.acceptedCandidateHead &&
+            run.interventions.some(i=>i.kind==='design'&&i.id===input.interventionId&&i.taskId===taskId&&i.attemptId===attemptId);
+          if(installed||auto){
+            record.interventionId=input.interventionId;
+            if(installed)record.repairRelease=installed.release;else record.recoveryWindow=grant.id;
+            save(run);
+          }
+          if(input.requireCandidateStart && !repair && !installed && !auto && !run.interventions.some(i=>i.id===input.interventionId&&i.attemptId===attemptId&&i.taskId===taskId&&i.kind==='verification'))throw Error('阻塞已变化');
+          this.submitDesignerAmendment(id,{expectedPlanRev:planRev,designerThreadId:proof.threadId,note:repair?repair.summary+'\n'+note:note,requireCandidateStart:!!(repair||auto||installed)||input.requireCandidateStart===true},(installed||auto)?{standingId:requestId,taskId,criticAttemptId:attemptId,rejectedRevision:run.candidateHead,acceptedRevision:run.acceptedCandidateHead}:undefined,repair);
         } else if(action==='verify'&&Object.hasOwn(input,'recipe')){
           throw Error('只允许项目预先登记的验证方案');
         } else if(action==='verify'){
@@ -3232,7 +3288,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if(prior.designHash&&createHash('sha256').update(prior.design).digest('hex')!==prior.designHash)throw Error('原设计摘要不一致');
       return this.submit({previousId:id,mode:'live',title:prior.title,design:prior.design,evidence:prior.evidence,delivery:prior.delivery},providers,prior);
     },
-    submit(input, providers = [], restart) {
+    submit(input, providers = [], restart, hostedDraft) {
       const mode = input.mode ?? 'fixed';
       if (!['fixed', 'live'].includes(mode)) throw new Error('未知运行模式');
       const prior = input.previousId ? get(input.previousId) : null;
@@ -3246,7 +3302,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if (prior && delivery!==(prior.delivery ?? 'report')) throw new Error('需要改变交付类型时请新建 Feature');
       if (prior?.candidateBase && prior.candidateBase.path!==candidateWorkspace) throw new Error('候选工作区与原设计不一致');
       const candidateBase=delivery==='candidate' ? (prior?.candidateBase ?? captureCandidateBase(candidateWorkspace)) : undefined;
-      const evidenceBase=mode==='live' && candidateWorkspace && (delivery==='report' || loadReportEvidence) ? captureEvidenceBase(candidateWorkspace) : undefined;
+      const evidenceBase=!((hostedDraft||prior?.hostedFeature)&&delivery==='report') && mode==='live' && candidateWorkspace && (delivery==='report' || loadReportEvidence) ? captureEvidenceBase(candidateWorkspace) : undefined;
       const reportEvidence=evidenceBase && loadReportEvidence ? registerReportEvidence(loadReportEvidence(),evidenceBase.path) : undefined;
       if(reportEvidence) evidenceBase.baseline=reportEvidence.revision;
       const candidateExecution=candidateBase && (prior ? prior.candidateExecution : candidateExecutor?.fingerprint);
@@ -3266,14 +3322,14 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       if(prior?.policy?.feature && dispatch.policy) dispatch.policy.feature=structuredClone(prior.policy.feature);
       if (prior && (prior.archivedAt || list().some(run => run.previousId === prior.id))) throw new Error('请从最新设计修订');
       const designerThreadId=prior?.designerThreadId ?? (input.designerThreadId ? required(input.designerThreadId,'Designer 会话 ID',36) : undefined);
-      const designerName=designerThreadId ? designerTitles.get(designerThreadId) ?? prior?.designerName : undefined;
+      const designerName=designerThreadId ? hostedDraft?.title ?? designerTitles.get(designerThreadId) ?? prior?.designerName : undefined;
       const taskNumberStart=prior ? Math.max(prior.taskNumberStart ?? 0,
         ...prior.plans.flatMap(plan=>plan.tasks.map(task=>task.number ?? 0))) : 0;
       if (input.designerThreadId && !designerName) throw new Error('本机未找到该 Designer 会话');
       const run = {
         id: randomUUID(), title: required(input.title, 'Feature 标题', 180), design: required(input.design, 'design.md'),
         evidence: typeof input.evidence === 'string' ? input.evidence : '',
-        designerName, designerThreadId, taskNumberStart, instanceName:prior?.instanceName,
+        designerName, designerThreadId, ...(hostedDraft||prior?.hostedFeature?{hostedFeature:true}:{}), taskNumberStart, instanceName:prior?.instanceName,
         designerWake:prior?.designerWake?.threadId===designerThreadId ? prior?.designerWake : undefined,
         designerWakeDisabled:prior?.designerThreadId===designerThreadId ? prior?.designerWakeDisabled : undefined,
         designerDuty:prior?.designerDuty?.threadId===designerThreadId && prior?.designerDuty?.state==='active' ? prior.designerDuty : undefined,
@@ -3282,7 +3338,7 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
         reportEvidence,requireEvidenceDeclaration:mode==='live' && runner.requireEvidenceDeclaration===true,
         steeringInput:prior?.steering?.status==='design' ? prior.steering : undefined,
         browserProfile:candidateExecution ? browserVerifier?.fingerprint : undefined,
-        lifecycle:lifecycle?.fingerprint,
+        lifecycle:(hostedDraft||prior?.hostedFeature)&&delivery==='report'?undefined:lifecycle?.fingerprint,
         dispatchRev:1, dispatchHistory:mode==='live' ? [{rev:1,at:new Date().toISOString(),...dispatch}] : [],
         designRev: (prior?.designRev ?? 0) + 1, previousId: prior?.id,
         calls: 0, plans: [], events: [], plannerAttempts: [],
@@ -3527,9 +3583,13 @@ export function openController(filename, runner, { concurrency = 2, candidateWor
       const amendmentId=randomUUID();
       let rejectedCandidate;
       if (replanRequest) {
-        if (run.designerDuty?.id!==replanRequest.dutyId || run.designerDuty.state!=='active' ||
-            !(Date.parse(run.designerDuty.deadline)>Date.now())) throw new Error('候选重排需要有效的 Designer 代班授权');
+        const standing=replanRequest.standingId && run.standingDecisions?.some(d=>d.requestId===replanRequest.standingId &&
+          d.action==='plan' && d.state==='pending' && (d.repairRelease||d.recoveryWindow) && d.threadId===designerThreadId && d.planRev===plan.rev &&
+          d.taskId===replanRequest.taskId && d.attemptId===replanRequest.criticAttemptId);
+        if (!standing && (!run.designerDuty || run.designerDuty.id!==replanRequest.dutyId || run.designerDuty.state!=='active' ||
+            !(Date.parse(run.designerDuty.deadline)>Date.now()))) throw new Error('候选重排需要有效的 Designer 代班授权');
         rejectedCandidate=prepareRejectedCandidateReplan(run,plan,amendmentId,replanRequest);
+        if(standing)Object.assign(rejectedCandidate,{standingId:replanRequest.standingId,sourcePlan:plan.rev});
       } else if (run.candidateExecution && run.candidateHead!==run.acceptedCandidateHead) {
         throw new Error('请先处理未验收候选');
       }

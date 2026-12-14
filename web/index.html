@@ -10,16 +10,24 @@
 <body>
 <header><div class="brand"><i class="brandmark" aria-hidden="true"></i><strong>Software Factory</strong><span id="health" aria-live="polite">连接中</span></div><div class="header-actions"><button id="settings">模型与调度</button></div></header>
 <main>
-  <nav class="rail" aria-label="工作台导航"><button id="home">工作台</button><span id="crumb"></span><button class="primary" id="create">＋ 新建功能</button></nav>
+  <nav class="rail" aria-label="工作台导航"><button id="home">工作台</button><span id="crumb"></span><button class="primary" id="create">＋ 新建功能点</button></nav>
   <section id="workspace">
     <div id="error" role="alert" hidden></div>
     <div id="content"></div>
   </section>
 </main>
+<dialog id="create-feature"><form>
+ <h2>新建功能点</h2>
+ <label>名称<input required maxlength="180" name="title" autocomplete="off" placeholder="例如，离线报表"></label>
+ <p class="muted">创建后先和 Designer 讨论。提交设计时才开始计时和派工。</p>
+ <output role="alert"></output>
+ <div class="actions"><button type="button" data-close="create-feature">取消</button><button type="submit" class="primary">创建</button></div>
+</form></dialog>
 <dialog id="submission">
   <form id="submitForm">
     <h2 id="submitTitle">提交设计</h2>
     <label id="deliveryField" hidden>交付类型<select id="delivery"><option value="report">报告</option><option value="candidate">代码候选与复验证据</option></select></label>
+    <p id="featureNotice" hidden>当前只能启动报告任务。代码任务需要先配置独立候选工作区，请勿用报告代替代码交付。</p>
     <label>设计标题<input id="featureTitle" required maxlength="180"></label>
     <label id="submissionDesignerField">Designer 会话 ID<input id="submissionDesignerId" maxlength="36"></label>
   <label>导入 design.md<input id="designFile" type="file" accept=".md,.txt,text/markdown,text/plain"></label>

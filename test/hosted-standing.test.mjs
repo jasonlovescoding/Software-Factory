@@ -132,3 +132,35 @@ test('first DAG recovery requires an installed profile on this design issue and 
  run.standingDecisions.push({requestId:plan.id,state:'applied'});
  assert.equal(designDisposition(run,issue).previous.state,'applied');
 });
+
+test('new window revisits an earlier escalation once, with no new write authority',async()=>{
+ const {run,issue,entry,message,calls,ctl}=scenario();
+ Object.assign(run,{state:'needs_design',authorityWindow:{id:'g',scopes:[],threadId:'owner',startedAt:new Date(Date.now()-500).toISOString(),deadline:new Date(Date.now()+60000).toISOString()}});
+ Object.assign(issue,{kind:'design',reason:'unknown source'});
+ run.standingDecisions=[{state:'applied',outcome:'escalate',interventionId:issue.id,at:new Date(Date.now()-5000).toISOString()}];
+ const plan=designDisposition(run,issue);
+ assert.deepEqual(plan.options,['report_defect','escalate']);
+ Object.assign(message,{id:plan.id,answer:JSON.stringify({action:'escalate',note:'missing'})});
+ run.authorityWindow.revokedAt=new Date().toISOString();
+ await assert.rejects(applyDecision(ctl,entry,message,plan),/授权已变化/);
+ assert.equal(calls.length,0);
+ delete run.authorityWindow.revokedAt;
+ await applyDecision(ctl,entry,message,plan);
+ run.standingDecisions.push({...calls[0].input,state:'applied',at:new Date().toISOString()});
+ assert.equal(designDisposition(run,issue),undefined);
+});
+
+test('live window permits a same-design plan on an exact rejected review before maintenance',async()=>{
+ const {run,issue,entry,message,calls,ctl}=scenario();
+ Object.assign(run,{state:'needs_design',acceptedCandidateHead:'accepted',authorityWindow:{id:'w',threadId:'owner',scopes:[],startedAt:new Date(Date.now()-1000),deadline:new Date(Date.now()+60000)}});
+ issue.kind='design';
+ const attempt=run.plans[0].tasks[0].attempts[0];
+ Object.assign(attempt,{phase:'critic',reviewedRevision:'base',status:'finished',accepted:false});
+ const plan=designDisposition(run,issue);
+ assert.ok(plan.options.includes('plan'));
+ Object.assign(message,{id:plan.id,answer:JSON.stringify({action:'plan',note:'isolate source mapping'})});
+ await applyDecision(ctl,entry,message,plan);
+ assert.equal(calls[0].input.recoveryWindow,'w');
+ attempt.reviewedRevision='old';
+ assert.ok(!designDisposition(run,issue).options.includes('plan'));
+});

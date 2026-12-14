@@ -212,6 +212,10 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       try { input=await readJson(req); }
       catch { return json({error:'需要有效的 JSON 请求'},400); }
       const title=typeof input.title==='string' ? input.title.trim() : '';
+      if(input.feature===true && title && Object.keys(input).every(k=>['feature','title'].includes(k))){
+        try{return json(await sessionManager.createFeature(title),201);}
+        catch(error){return json({error:error.message},400);}
+      }
       if(Object.keys(input).some(key=>!['title','discussionRunId'].includes(key)) || !title) {
         return json({error:'请填写讨论标题'},400);
       }
@@ -231,10 +235,12 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       if(req.method==='POST') {
         try { message=await readJson(req); }
         catch { return json({error:'需要有效的 JSON 消息'},400); }
-        if(typeof message?.modelTicket==='string' && Object.keys(message).length===1){
+        if(typeof message?.modelTicket==='string' && Object.keys(message).every(k=>['modelTicket','ceilingTicket'].includes(k))){
           const ticket=ctl.modelCatalog?.().tickets.find(t=>t.id===message.modelTicket&&t.provider==='codex');
           if(!ticket)return json({error:'请在可用的 Codex 模型中选择'},400);
-          try{return json(sessionManager.switchModel(threadId,ticket));}
+          const ceiling=message.ceilingTicket && sessionTickets(ctl).find(t=>t.id===message.ceilingTicket&&t.provider==='codex');
+          if(message.ceilingTicket&&!ceiling)return json({error:'会话最高档位不可用'},400);
+          try{return json(sessionManager.switchModel(threadId,ticket,ceiling));}
           catch{return json({error:'会话模型未更改'},409);}
         }
         if(typeof message?.advise==='string' && Object.keys(message).length===1){
@@ -264,7 +270,7 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       const tasks=(plan?.tasks ?? []).map(task=>({id:task.id,
         title:task.number ? 'T-'+task.number+' · '+task.title : task.title,
         state:taskDisplayState(task,plan.tasks,run)}));
-      if(req.method==='GET') return json({...snapshot,tasks,...(ctl.modelCatalog&&!readOnly?{choices:ctl.modelCatalog().tickets.filter(t=>t.provider==='codex'&&t.effort).map(({id,model,effort})=>({id,model,effort}))}:{})});
+      if(req.method==='GET') return json({...snapshot,tasks,...(ctl.modelCatalog&&!readOnly?{sessionOrder:sessionTickets(ctl).map(t=>t.id),choices:ctl.modelCatalog().tickets.filter(t=>t.provider==='codex'&&t.effort).map(({id,model,effort})=>({id,model,effort}))}:{})});
       const {id,text,taskId}=message;
       let context;
       if(taskId) {
@@ -385,7 +391,7 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
       if (req.url==='/src/task-artifacts.mjs') return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(readFileSync(new URL('./task-artifacts.mjs',import.meta.url)));
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits,...(sessionManager ? {hostedSessions:true} : {})});
+      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits,...(sessionManager ? {hostedSessions:true,featureCandidates:candidateEnabled&&!factoryIdentity?.owner} : {})});
       if (req.url === '/api/execution-limits' && limitSettings) return json({...limitSettings.describe(),editable:!readOnly,desktopAgentToolsEnabled:Boolean(desktopAgentTools)});
       if (req.url === '/api/run-events' && ctl.subscribeChanges) {
         const key=randomUUID();
@@ -568,7 +574,18 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       finally {confirmingDuty=false;}
     }
     const routes = new Map([
-      ['/api/submit', body => ctl.submit(body, runners.list())],
+      ['/api/submit', body => {
+        if(!body.featureThread)return ctl.submit(body,runners.list());
+        const draft=sessionManager?.get(body.featureThread);
+        if(!draft?.designing||draft.threadId!==body.featureThread||draft.status==='running'||body.previousId||
+          ctl.list().some(r=>r.designerThreadId===draft.threadId))throw Error('请等待当前设计讨论结束，或回到已有运行');
+        if(!['candidate','report'].includes(body.delivery))throw Error('请选择交付类型');
+        if(body.delivery==='candidate'&&(factoryIdentity?.owner||!candidateEnabled))throw Error('代码交付需要独立候选工作区。当前项目尚未分配，已保留设计，不会借用其他功能点的工作区。');
+        const run=ctl.submit({title:draft.title,design:body.design,evidence:body.evidence,mode:'live',delivery:body.delivery,
+          designerThreadId:draft.threadId},runners.list(),undefined,draft);
+        sessionManager.bind(draft.threadId,run.id);
+        return run;
+      }],
       ['/api/task-feedback', body => ctl.submitTaskFeedback(body)],
       ['/api/ladder', body => ctl.reorder(body.order)],
       ['/api/ladder-save', body => ctl.replaceLadder(body)],
@@ -625,6 +642,11 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
     try {
       const body=await readJson(req);
       const checkDesignerTarget=()=>{
+        if(req.url==='/api/submit'&&body.featureThread){
+          if(pipeToken||!sessionManager?.get(body.featureThread)?.designing||req.headers['sec-fetch-site']!=='same-origin'||
+             !pages.has(req.headers['x-factory-page']))throw Error('请通过当前工作台提交功能点');
+          return;
+        }
         if(factoryIdentity?.owner && req.url==='/api/submit') throw Error('此工厂仅接受登记的 Designer，请使用 /api/designer-design 提交并提供 designerThreadId');
         if(['/api/submit','/api/designer-design','/api/designer-bind'].includes(req.url)) {
           const designer=body.designerThreadId ?? body.threadId;
@@ -775,15 +797,22 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const sessionDirectory=process.env.FACTORY_SESSION_DIRECTORY;
   let sessionManager;
   if(sessionDirectory){
-    if(bridgeUrl || !notificationThread || pipe || !process.env.FACTORY_DESIGNER_APP_SERVER_MODEL) throw Error('托管会话需要直连的本机工作台和已绑定的 Designer');
+    if(bridgeUrl || (!notificationThread && process.env.FACTORY_DESIGNER_OWNER) || pipe || !process.env.FACTORY_DESIGNER_APP_SERVER_MODEL) throw Error('托管会话需要直连的本机工作台和已绑定的 Designer');
     const {SessionManager}=await import('./session-manager.mjs');
-    sessionManager=new SessionManager({directory:resolve(sessionDirectory),model:process.env.FACTORY_DESIGNER_APP_SERVER_MODEL,
+    sessionManager=new SessionManager({tickets:()=>sessionTickets(ctl),directory:resolve(sessionDirectory),model:process.env.FACTORY_DESIGNER_APP_SERVER_MODEL,
       executable:process.env.FACTORY_CODEX_EXECUTABLE});
+    if(notificationThread){
     const current=ctl.list().filter(run=>run.designerThreadId===notificationThread && run.state!=='superseded' && !run.archivedAt);
     if(current.length!==1) throw Error('请选择仅有一个当前运行的 Designer');
     if(current[0].designerDuty?.state==='active') throw Error('请先完成当前代班，再切换托管会话');
     await sessionManager.attach(current[0]);
+    }
     await sessionManager.restoreDiscussions();
+    for(const run of ctl.list().filter(r=>r.hostedFeature&&r.state!=='superseded')){
+      const session=sessionManager.get(run.designerThreadId);
+      if(!session?.feature)throw Error('功能点未绑定托管会话');
+      sessionManager.bind(session.threadId,run.id);
+    }
   }
   const designerSender=sessionManager ? sessionManager.sender : bridgeUrl ? async payload=>{
     const response=await fetch(bridgeUrl,{method:'POST',headers:{'Authorization':'Bearer '+bridgeToken,'Content-Type':'application/json'},
@@ -804,7 +833,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   };
   const factoryIdentity={port,pipe,instance:process.env.FACTORY_INSTANCE ?? null,owner:process.env.FACTORY_DESIGNER_OWNER,
     database:scope(db),candidate:scope(workspace),merge:scope(main)};
-  if(factoryIdentity.owner && ctl.list().some(run=>run.designerThreadId!==factoryIdentity.owner)) {
+  if(factoryIdentity.owner && ctl.list().some(run=>run.designerThreadId!==factoryIdentity.owner && !(run.hostedFeature && run.delivery==='report' && sessionManager?.get(run.designerThreadId)?.feature))) {
     throw Error('该数据库中存在不属于登记 Designer 的运行');
   }
   const registryConfig=process.env.FACTORY_PROJECT_FACTORIES;
@@ -845,7 +874,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   server.listen(pipe ? {path:factoryPipePath(pipe)} : {port,host:'127.0.0.1'}, () => {
     if(sessionManager){
       const bound=sessionManager.list().find(s=>s.boundThreadId===notificationThread);
-      sessionManager.handover(ctl.get(bound.runId));
+      if(notificationThread&&bound)sessionManager.handover(ctl.get(bound.runId));
       server.once('close',()=>sessionManager.close());
     }
     console.log('Software Factory  '+(pipe ? 'private pipe '+pipe : 'http://127.0.0.1:'+server.address().port));
@@ -863,4 +892,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       setInterval(poll,2500).unref();
     }
   });
+}
+
+function sessionTickets(ctl){
+  const available=ctl.modelCatalog().tickets;
+  return (ctl.ladder?.()??available.map(t=>t.id)).map(id=>available.find(t=>t.id===id)).filter(t=>t?.provider==='codex'&&t.effort);
 }

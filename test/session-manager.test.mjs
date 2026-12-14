@@ -23,7 +23,7 @@ function setup(t){
         if(method==='thread/resume'||method==='thread/read') return {thread};
         assert.equal(method,'turn/start');
         const turn={id:randomUUID(),status:'inProgress',items:[{type:'userMessage',content:p.input}]};
-        thread.turns.push(turn);starts.push(turn);
+        thread.turns.push(turn);turn.params=p;starts.push(turn);
         return {turn};
       },
       waitForTurn(id,turnId){
@@ -120,4 +120,27 @@ test('queued messages retain the selected Codex model and effort when switching'
  m.enqueue(s.threadId,{id:randomUUID(),text:'second'});
  assert.deepEqual(m.get(s.threadId).messages.map(x=>[x.model,x.effort]),[['fake','low'],['next','medium']]);
  starts[0].finish('ok');await tick();starts[1].finish('ok');await tick();
+});
+
+test('one bounded upgrade per question, manual pin wins, wake receipt waits for final turn',async t=>{
+ const {make,starts}=setup(t),m=make(),s=await m.ensure(spec);
+ const [top,mid,base]=['high','medium','low'].map(id=>({id,provider:'codex',model:'fake',effort:id}));
+ m.tickets=()=>[top,mid,base];
+ m.switchModel(s.threadId,base,mid);
+ const wake=m.wake({threadId:s.threadId,key:'a',text:'event'});
+ await tick();
+ const req=id=>JSON.stringify({upgradeTicket:id,reason:'complex'});
+ starts[0].finish(req('medium'));await tick();
+ assert.equal(starts[1].params.effort,'medium');
+ starts[1].finish('final');
+ assert.equal((await wake).turnId,starts[1].id);
+ assert.equal(m.get(s.threadId).messages[0].upgrade.reason,'complex');
+ m.enqueue(s.threadId,{id:'b',text:'next'});await tick();
+ assert.equal(starts[2].params.effort,'low');
+ starts[2].finish(req('high'));await tick();
+ assert.equal(m.get(s.threadId).messages[1].status,'failed');
+ m.enqueue(s.threadId,{id:'c',text:'next'});await tick();
+ m.switchModel(s.threadId,base);
+ starts[3].finish(req('medium'));await tick();
+ assert.equal(starts.length,4);
 });

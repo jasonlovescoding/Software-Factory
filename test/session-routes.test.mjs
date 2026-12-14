@@ -135,3 +135,30 @@ test('factory chat is opt-in and read-only chat rejects input',async t=>{
     body:JSON.stringify({title:'Discussion'}),
   })).status,405);
 });
+
+test('chat ceiling uses saved ladder order, manual choice pins even outside ladder',{skip:!process.env.FACTORY_TEST_PLAYWRIGHT},async t=>{
+ const {chromium}=await import('node:url').then(({pathToFileURL})=>import(pathToFileURL(process.env.FACTORY_TEST_PLAYWRIGHT+'/index.mjs')));
+ const {SessionManager}=await import('../src/session-manager.mjs');
+ const {mkdtempSync,rmSync}=await import('node:fs');
+ const dir=mkdtempSync((await import('node:os')).tmpdir()+'/chat-ui-');
+ const tickets=['low','high','medium'].map(id=>({id,provider:'codex',model:'fake',effort:id}));
+ const ctl={modelCatalog:()=>({tickets}),ladder:()=>['medium','low']};
+ const manager=new SessionManager({directory:dir,tickets:()=>[tickets[2],tickets[0]],model:'fake',open:()=>({notify(){},close(){},async request(method){if(method==='thread/start')return {thread:{id:randomUUID()}};return {};}})});
+ t.after(()=>{manager.close();rmSync(dir,{recursive:true,force:true});});
+ const {threadId}=await manager.createDiscussion('测试');
+ const {base}=await listen(t,ctl,{sessionManager:manager});
+ const browser=await chromium.launch({executablePath:process.env.FACTORY_TEST_CHROME});
+ t.after(()=>browser.close());
+ const page=await browser.newPage();page.setDefaultTimeout(3500);
+ await page.goto(base+'/chat.html?thread='+threadId);
+ await page.waitForSelector('#session-ceiling option[value=medium]',{state:'attached'});
+ assert.equal(await page.locator('#session-ceiling option').count(),2);
+ for(const [picker,value] of [['ceiling','medium'],['model','high']]){
+   const saved=page.waitForResponse(r=>r.request().method()==='POST');
+   await page.selectOption('#session-'+picker,value);
+   assert.equal((await saved).status(),200);
+   await page.reload();
+   await page.waitForFunction(v=>document.querySelector('#session-'+v[0]).value===v[1],[picker,value]);
+   assert.equal(manager.get(threadId).ceiling,picker==='model'?undefined:'medium');
+ }
+});

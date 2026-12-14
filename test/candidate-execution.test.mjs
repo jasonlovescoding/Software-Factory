@@ -1939,3 +1939,98 @@ test('explicit epoch restart preserves original design and accepted head exactly
    assert.throws(()=>ctl.restartEpoch(original.id,1,head,[]),/不匹配/);
  }finally{ctl.close()}
 });
+
+for(const mode of ['window','fix'])test(mode+' Standing recovery preserves the rejected candidate before activating a same-epoch plan from the accepted base',async t=>{
+  const {root,checkout,profile,base}=fixture(t);
+  const thread='00000000-0000-7000-8000-000000000101';
+  const task=id=>({id,title:id,instruction:'Edit tested source',criteria:'The output meets the unchanged design'});
+  let rewritten=0;
+  const runner=Object.assign(async (phase,context)=>{
+    if(phase==='planner') {
+      if(!context.designAmendment && rewritten++)return {needsDesign:'Needs new plan'};if(!context.designAmendment) return {plan:'# Initial',tasks:[task('original')]};
+      const saved=context.designAmendment.rejectedCandidate;
+      assert.equal(saved.acceptedRevision,base);
+      assert.equal(saved.rejectedRevision,git(checkout,'rev-parse','HEAD'));
+      assert.equal(saved.reviewReason,'Rejected source for the original work order');
+      if(!rewritten++) return {needsDesign:'Requires more context'};
+      return {plan:'# Replan within the existing design',tasks:[{...task('replacement'),method:'candidate',proof:'test',missingInputs:[],checks:context.evidencePolicy.obligations.map(c=>c.id)}]};
+    }
+    if(phase==='actor') {
+      const value=context.task.id==='original' ? 2 : 3;
+      if(value===3) {
+        assert.equal(context.candidate.head,base);
+        assert.equal(context.candidate.editable[0].content,'export const result = 0;\n');
+      }
+      return {report:'Changed tracked value',edits:[{path:'feature.mjs',content:'export const result = '+value+';\n'}]};
+    }
+    return {accepted:context.task.id==='replacement',reason:context.task.id==='original' ?
+      'Rejected source for the original work order' : 'Verified the replacement independently'};
+  },{available:()=>true});
+  const ctl=openController(':memory:',runner,{candidateWorkspace:checkout,
+    candidateExecutor:createCandidateExecutor(checkout,profile),designerTitles:new Map([[thread,'Designer']])});
+  try {
+    ctl.configureDispatch({maxRedoes:0,plannerRevisions:2});
+    const run=ctl.submit({...submit,designerThreadId:thread});
+    await ctl.tick();
+    await ctl.tick();
+    await ctl.tick();
+    await ctl.tick();const previous=ctl.get(run.id);
+    const task=previous.plans[0].tasks[0];
+    const review=task.attempts.at(-1), rejected=previous.candidateHead;
+    assert.equal(previous.acceptedCandidateHead,base);
+    assert.equal(review.accepted,false);
+    assert.equal(git(checkout,'rev-parse','HEAD'),rejected);
+
+    assert.equal(previous.state,'needs_design');
+    const issue=previous.interventions[0];
+    const key={id:run.id,planRev:1,taskId:task.id,attemptId:review.id,dispatchRev:previous.dispatchRev,candidateHead:rejected,interventionId:issue.id};
+    const proof={threadId:thread,messageId:'test-maint'};
+    await ctl.standingAction({...key,action:'disposition',requestId:'defect',outcome:'report_defect',note:'Need input',evidence:'source'},proof);
+    const {designDisposition}=await import('../src/hosted-standing.mjs');
+    const snap=ctl.get(run.id);
+    assert.equal(designDisposition(snap,issue),undefined);
+    const fix={...key,runId:run.id,designerThreadId:thread,release:'test',summary:'Inputs now available',reportId:'defect'};
+    if(mode==='fix')await ctl.delegateInbox({id:run.id,interventionId:issue.id},async()=>({threadId:thread,turnId:'turn'}));
+    if(mode==='fix')assert.equal(ctl.recordMaintenanceFix(fix),true);
+    snap.maintenanceFixes=[fix];
+    assert.ok(designDisposition(snap,issue).options.includes('plan'));
+    await assert.rejects(ctl.standingAction({...key,action:'plan',requestId:'stale',release:'wrong',note:'try',requireCandidateStart:true},{...proof,messageId:'stale'}));
+    const authorization=mode==='window'?{recoveryWindow:ctl.windowAuthority({id:run.id,threadId:thread,minutes:10,scopes:[]}).id}:{release:'test'};
+    await ctl.standingAction({...key,action:'plan',requestId:'valid',...authorization,note:'narrow scope',requireCandidateStart:true},{...proof,messageId:'valid'});
+    await ctl.tick();
+    assert.equal(ctl.get(run.id).plans.length,2,ctl.get(run.id).notice);
+    assert.equal(git(checkout,'rev-parse','HEAD'),base);
+  }finally{ctl.close();}
+});
+
+for(const explicit of [true,false])test(String(explicit)+' candidate report remedy returns to Actor on same revision and requires independent review',async t=>{
+ const {checkout,profile}=fixture(t);
+ let revision;
+ const phases=[];
+ const runner=Object.assign(async(phase,ctx)=>{
+   phases.push(phase);
+   if(phase==='planner')return {plan:'Plan',tasks:[{id:'result',title:'Result',instruction:'Change result',criteria:'Result equals 2'}]};
+   if(phases.length===2)return {report:'First',edits:[{path:'feature.mjs',content:'export const result = 2;\n'}]};
+   if(phases.length===3){
+     revision=ctx.candidate.artifact.revision;
+     return {accepted:false,reason:'Need comparison',failure:{kind:'evidence_missing',criterion:'comparison',actorRemedy:{kind:'report',instruction:'Compare observations'}}};
+   }
+   if(phase==='actor'){
+     assert.equal(ctx.reportRepair.revision,revision);
+     return {report:'Comparison',...(explicit?{reuseRevision:revision}:{edits:[]})};
+   }
+   assert.equal(ctx.task.report,'Comparison');
+   assert.equal(ctx.candidate.artifact.revision,revision);
+   return {accepted:true,reason:'Checked'};
+ },{available:()=>true});
+ const ctl=openController(':memory:',runner,{candidateWorkspace:checkout,candidateExecutor:createCandidateExecutor(checkout,profile)});
+ try{
+   const {id}=ctl.submit(submit);await ctl.drain();
+   const run=ctl.get(id),task=run.plans[0].tasks[0];
+   assert.deepEqual(phases,['planner','actor','critic','actor','critic']);
+   assert.equal(run.state,'audit',run.notice||task.feedback);
+   assert.equal(task.redoes,1);
+   assert.equal(task.attempts[3].actorAttemptId,task.attempts[2].id);
+   assert.equal(git(checkout,'rev-parse','HEAD'),revision);
+ }finally{ctl.close();}
+});

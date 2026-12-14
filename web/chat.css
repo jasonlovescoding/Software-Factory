@@ -110,3 +110,5 @@ details .role-session{padding-left:24px;background:#f6f9f8}
 #sessions .chat-session[aria-current=page],#role-records>.role-session[aria-current=page],#role-records details:has([aria-current=page]){
   background:#e6f3ec;border-color:#aecfbf;box-shadow:inset 3px 0 #267558;color:#135741
 }
+
+#model-control label{display:flex;align-items:center;gap:8px}#model-control select:is(#session-model,#session-ceiling){font:inherit;color:#16374c;background:white;padding:6px;border:1px solid #bccbd4;border-radius:6px;flex:1;min-width:0}

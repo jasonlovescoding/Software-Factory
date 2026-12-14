@@ -101,7 +101,7 @@ Windows 上可用 `FACTORY_BUILD_CODEX_EXECUTABLE` 指定当前 Codex CLI 的绝
 
 在「效果与证据」反馈。「评论」随下一次 Critic 评审提供，不打断在途工作。「修正」中断目标 Actor，带着反馈重派同一任务。Critic 按原标准评审，受影响的下游按原 DAG 重新执行。「打回」中断当前 Feature 在途的 Actor 和 Critic，交 Planner 重排。Planner 若返回 `needsDesign`，工作台展示设计交接，等待新版设计。被中断的尝试仍保留；晚到结果不会进入任务或推进 DAG。
 
-1. 在操作台选择「新建功能」，导入或粘贴设计文档，使用「模型与调度」的默认路由和执行保护。根目录 [design.md](design.md) 是工厂自身的架构文档。
+1. 在工作台选择「新建功能点」。启用[托管会话](docs/hosted-sessions.md)时，先输入名称，和 Designer 讨论后再提交首版设计。未启用时直接导入或粘贴设计文档。提交时使用「模型与调度」的默认路由和执行保护。根目录 [design.md](design.md) 是工厂自身的架构文档。
 2. 查看由 Controller 启动的 Planner、生成的计划和任务图。打开任务看结果、验证记录和返工原因。在「版本文档」核对设计、计划和编排。
 3. 所有任务通过后进入待人工 Audit，可在「记录终验」记录验收。提交新版设计会停止旧版继续派工。中断后先核对派工和回执，详见[恢复规则](docs/states.md)。
 

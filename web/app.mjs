@@ -50,7 +50,7 @@ async function hostedDirectory(enabled) {
       if(!response.ok) throw new Error();
       return response.json();
     }).then(({sessions})=>new Map(sessions.flatMap(item=>[
-      [item.threadId,{id:item.threadId}],
+      [item.threadId,{id:item.threadId,...(item.designing?{draft:item.title}:{})}],
       ...(item.boundThreadId && item.boundThreadId!==item.threadId
         ? [[item.boundThreadId,{id:item.threadId,desktop:true}]] : []),
     ]))).catch(()=>hostedDesigners);
@@ -155,6 +155,7 @@ async function refresh(force = false) {
   const next = JSON.stringify([data,taskTokenBudget,hostedSessions,Array.from(directory),Boolean(runtime.deadline && Date.now()>=runtime.deadline)]);
   if (!force && next === fingerprint) return;
   fingerprint = next;
+  if(hostedSessions&&location.search==='?newFeature=1'){history.replaceState(null,'','/');createFeature();}
   runs = data.map(fillLegacyTaskNumbers);
   for(const id of replyDrafts.keys()) {
     if(!runs.some(run=>run.interventions?.some(issue=>issue.id===id))) replyDrafts.delete(id);
@@ -1238,6 +1239,7 @@ function renderIndex(content) {
     if(items.length) return items;
     return [{id:null,designerName:factory.label,factory,state:factory.online?'等待提交设计':'工厂离线'}];
   });
+  const drafts=[...hostedDesigners.values()].filter(item=>item.draft);
   const groups = featureGroups([...runs,...children]);
   const overview = add(content,'section','','overview index-heading');
   add(overview,'h1','工厂实例');
@@ -1262,13 +1264,19 @@ function renderIndex(content) {
   const tabs = add(panel,'div','','switcher list-tabs');
   groups.forEach((group,index)=>{
     const tab=action(tabs,group.title,()=>{listIndex=index; render();});
-    add(tab,'span',String(group.items.length),'counter');
+    add(tab,'span',String(group.items.length+(index===0?drafts.length:0)),'counter');
     tab.setAttribute('aria-pressed',String(index===listIndex));
   });
   const table = add(panel,'table','','registry');
   const labels = add(add(table,'thead',''),'tr','');
   for (const label of ['工厂实例','版本','状态']) add(labels,'th',label);
   const body = add(table,'tbody','');
+  if(!listIndex)for(const draft of drafts){
+    const row=add(body,'tr','');
+    add(add(row,'td',''),'a',draft.draft,'designer-link').href='/?feature='+encodeURIComponent(draft.id);
+    add(row,'td','—');
+    add(row,'td','designing');
+  }
   for (const item of groups[listIndex].items) {
     const row=add(body,'tr','');
     const cell=add(row,'td','');
@@ -1282,14 +1290,14 @@ function renderIndex(content) {
       'epoch '+epoch+' / ver '+(version?.ver ?? '—')+' / rev '+(version?.rev ?? '—'),'registry-version');
     renderFeatureStatus(add(row,'td',''),item);
   }
-  if (!groups[listIndex].items.length) {
+  if (!groups[listIndex].items.length&&(listIndex||!drafts.length)) {
     const empty=add(panel,'div','','empty-board');
     const symbol=add(empty,'div','','empty-symbol');
     symbol.setAttribute('aria-hidden','true');
     for(let i=0;i<3;i++) add(symbol,'i','');
     add(empty,'h3',['暂无进行中的 Feature','暂无已完成的 Feature','暂无已归档的 Feature'][listIndex]);
     add(empty,'p',['提交设计后，可在这里跟踪任务和验收结果。','通过最终验收的 Feature 会列在这里。','已完成的 Feature 可以从详情页归档。'][listIndex]);
-    if(listIndex===0) action(empty,'新建功能',()=>showSubmission(),true);
+    if(listIndex===0) action(empty,'新建功能点',createFeature,true);
   }
 }
 
@@ -1740,19 +1748,20 @@ function openGrant(run){
     eta.textContent=Number.isSafeInteger(n)&&n>0&&Number.isFinite(end.getTime())?'预计截止 '+end.toLocaleString('zh-CN',{hour12:false})+' · 从确认时起算':'请填写至少 1 分钟的有效时长';
   };
   preview();row.oninput=preview;
-  add(form,'h3','允许的操作');
+  add(form,'p','Designer 平时就能查阅资料、登记缺陷，并按规则恢复任务。开始后会复查等待主创裁决的设计事项，新阻塞由工厂主动通知。');
+  add(form,'h3','额外权限（可不选）');
   const scopes=[];
   for(const [key,label] of [['audit','终验与合入'],['design','修改设计目标和成功标准']]){
     const line=add(form,'label','','grant-choice'),check=add(line,'input');
     check.type='checkbox';check.value=key;line.append(' '+label);scopes.push(check);
   }
-  add(form,'p','仅对当前设计生效，切换设计后失效。不会提高费用上限，也不会启动定时代班。','muted');
+  add(form,'p','仅对当前设计生效，切换设计后失效。不勾选时仍可复查阻塞、按原设计重排任务。不会代你终验或修改设计。不会提高费用上限，也不会启动定时代班。','muted');
   const feedback=add(form,'p','','grant-error');
   const send=add(form,'button','确认授权','primary');send.type='submit';
   form.onsubmit=async e=>{
     e.preventDefault();
     const choices=scopes.filter(x=>x.checked).map(x=>x.value);
-    if(!choices.length||!Number.isSafeInteger(total())||total()<1)return feedback.textContent='请填写有效时长并勾选允许的操作。';
+    if(!Number.isSafeInteger(total())||total()<1)return feedback.textContent='请填写有效时长。';
     if(selectedRun()?.id!==run.id||selectedRun()?.designerThreadId!==run.designerThreadId)return feedback.textContent='绑定已变化，请重新打开。';
     close.disabled=send.disabled=true;feedback.textContent='正在保存授权…';
     try{
@@ -1775,7 +1784,7 @@ function updateAuthority(){
     return '剩余 '+Math.floor(seconds/3600)+' 时 '+Math.floor(seconds%3600/60)+' 分 '+seconds%60+' 秒 · 至 '+new Date(d.deadline).toLocaleString('zh-CN',{hour12:false});
   };
   const labels={design:'设计与成功标准',audit:'终验与合入',featureLimits:'全局额度（指定范围）'};
-  const text=active?'主创授权 · '+grant.scopes.map(k=>labels[k]??k).join('、')+' · '+timed(grant):
+  const text=active?(grant.scopes.length?'主创授权 · '+grant.scopes.map(k=>labels[k]??k).join('、'):'值守中 · 无额外权限')+' · '+timed(grant):
     '无主创授权'+(grant?.revokedAt?' · 已撤销':grant&&Date.parse(grant.deadline)<=now?' · 已到期':'');
   const dutyText=valid&&duty?.state==='active'&&Date.parse(duty.deadline)>now?' · 代班中 · '+timed(duty):'';
   const label=slot.querySelector('span');
@@ -1797,6 +1806,22 @@ function render() {
   const content = $('content');
   const run = selectedRun();
   if(run && new URLSearchParams(location.search).has('read') && content.querySelector('.reading-page'))return;
+  const draftId=new URLSearchParams(location.search).get('feature');
+  if(!run&&draftId&&hostedDesigners.get(draftId)?.draft){
+    if(content.querySelector('.hosted-frame')?.dataset.draft===draftId)return;
+    content.replaceChildren();
+    $('crumb').textContent=' / '+hostedDesigners.get(draftId).draft;
+    const bar=add(content,'div','','actions');
+    add(bar,'span','designing · 尚未派工','muted');
+    action(bar,'提交设计',async()=>{
+      const draft=await api('sessions/'+draftId);
+      await showSubmission(undefined,draft);
+    },true);
+    const frame=add(content,'iframe','','hosted-frame');
+    frame.title='Designer 会话';frame.dataset.draft=draftId;
+    frame.src=chatLink(draftId)+'&embedded=1';
+    return;
+  }
   const existing=content.querySelector('.hosted-frame');
   if(featurePane==='chat' && run && existing?.dataset.run===run.id && existing.dataset.title===instanceName(run)){
     const plan=run.plans.find(p=>p.rev===viewedRev)??run.plans.at(-1);
@@ -2115,19 +2140,45 @@ function showAudit(run) {
   $('detail').showModal();
 }
 
-async function showSubmission(run) {
+let featureThread;
+function createFeature(){
+  if(!hostedSessions)return showSubmission();
+  if(factoryPrefix)return location.assign('/?newFeature=1');
+  const dialog=$('create-feature'),form=dialog.querySelector('form');
+  form.reset();form.querySelector('output').textContent='';
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const button=form.querySelector('[type=submit]');
+    if(button.disabled)return;
+    button.disabled=true;
+    try{
+      const draft=await api('sessions',{feature:true,title:form.elements.title.value.trim()});
+      location.assign('/?feature='+encodeURIComponent(draft.threadId));
+    }catch(error){form.querySelector('output').textContent=error.message;button.disabled=false;}
+  };
+  form.querySelector('[type=submit]').disabled=false;
+  dialog.showModal();
+  form.elements.title.focus();
+}
+async function showSubmission(run,draft) {
+  featureThread=draft?.threadId;
   try { candidateEnabled=Boolean((await api('health')).candidateEnabled); } catch { candidateEnabled=false; }
   previousId=run?.id;
   $('deliveryField').hidden=!candidateEnabled && run?.delivery!=='candidate';
   $('delivery').disabled=Boolean(run);
+  const unavailable=draft&&runtime.featureCandidates===false;
+  const codeOption=$('delivery').querySelector('[value=candidate]');
+  codeOption.disabled=!!unavailable;
+  codeOption.textContent=unavailable?'代码候选（需独立工作区）':'代码候选与复验证据';
+  $('featureNotice').hidden=!unavailable;
   $('delivery').value=run?.delivery ?? 'report';
-  $('submitTitle').textContent=run?'提交新版设计':'新建功能';
-  $('featureTitle').value=run?.title ?? '';
-  $('submissionDesignerField').hidden=Boolean(run);
-  $('submissionDesignerId').required=!run;
+  $('submitTitle').textContent=run?'提交新版设计':draft?'提交首版设计':'新建功能点';
+  $('featureTitle').value=draft?.title??run?.title??''; $('featureTitle').readOnly=!!draft;
+  $('submissionDesignerField').hidden=Boolean(run||draft);
+  $('submissionDesignerId').required=!run&&!draft;
   $('submissionDesignerId').readOnly=Boolean(factoryPrefix) || Boolean(run);
   $('submissionDesignerId').value=run?.designerThreadId ?? factoryPrefix.split('/').at(-1);
-  $('design').value=run?.design ?? '';
+  $('design').value=run?.design ?? draft?.messages.findLast(m=>m.status==='completed'&&m.source==='user'&&/^[-*] SC-[1-9]/m.test(m.answer))?.answer??'';
   $('design').placeholder='## 目标\n\n## 动机\n\n## 成功标准\n- SC-1 可核验的目标和通过条件\n\n## 范围与约束\n\n## 候选方案';
   $('designFile').value='';
   $('evidence').value=run?.evidence ?? '';
@@ -2154,9 +2205,10 @@ if (typeof document !== 'undefined') {
     try {
       await api('dispatch');
       const result=await api('submit',{
-        title:$('featureTitle').value, designerThreadId:$('submissionDesignerId').value.trim() || undefined, design:$('design').value, evidence:$('evidence').value, mode:'live', previousId, delivery:$('delivery').value,
+        featureThread,title:$('featureTitle').value, designerThreadId:$('submissionDesignerId').value.trim() || undefined, design:$('design').value, evidence:$('evidence').value, mode:'live', previousId, delivery:$('delivery').value,
       });
       selected=result.id;
+      if(featureThread){hostedDirectoryUntil=0;featurePane='progress';}
       history.replaceState(null,'',runLink(selected));
       viewedRev=undefined;
       $('submission').close();
@@ -2742,7 +2794,7 @@ if (typeof document !== 'undefined') {
       if (!$('servicesPane').hidden) void checkTickets();
     };
   }
-  $('create').onclick=()=>showSubmission();
+  $('create').onclick=createFeature;
   $('probeAll').onclick=()=>checkTickets(true);
   $('addLadderTicket').onclick=openLadderPool;
   $('saveLadder').onclick=saveLadder;

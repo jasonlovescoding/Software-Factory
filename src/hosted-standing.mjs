@@ -1,4 +1,4 @@
-import {plannerRepair} from './plan-evidence.mjs';
+import {plannerRepair,sources} from './plan-evidence.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 const hash=text=>createHash('sha256').update(text).digest('hex');
@@ -41,6 +41,11 @@ export function requestPlan(run,issue,request){
     text:issue.title+' · 评估同一设计下的重新规划',previous:run.standingDecisions?.find(d=>d.requestId===id)};
 }
 
+function activeWindow(run){
+  const grant=run.authorityWindow;
+  if(grant&&!grant.revokedAt&&grant.threadId===run.designerThreadId&&Date.parse(grant.startedAt)<=Date.now()&&Date.parse(grant.deadline)>Date.now())return grant;
+}
+
 export function designDisposition(run,issue){
   const fix=run.maintenanceFixes?.findLast(f=>f.interventionId===issue.id&&f.browserProfile&&f.browserProfile===run.browserProfile);
   if(fix&&issue.kind==='design'&&run.state==='needs_design'&&!run.plans.length&&!run.operatorPause&&!run.archivedAt){
@@ -49,18 +54,46 @@ export function designDisposition(run,issue){
       text:'核验恢复条件 · 首版规划',context:JSON.stringify({design:run.design,reason:issue.reason,installed:fix.summary})+
       '\n核对已安装能力。若有可独立执行且能验收的前置任务，可选择 plan 恢复首版规划。保留全部标准，将尚缺的后续验证能力明确列为对应阶段的依赖，不允许把能力登记当作验收通过。没有任何可执行起点则 report_defect，涉及主创取舍才 escalate。只回复 JSON {"action":"plan 或 report_defect 或 escalate","note":"处理依据和具体规划要求"}'};
   }
-  if(run.state!=='needs_design'||issue.kind!=='design'||run.operatorPause||run.archivedAt||
-    run.standingDecisions?.some(d=>d.interventionId===issue.id&&d.state==='applied'))return;
-  const key=scope(run,issue),id='decision-'+hash(JSON.stringify([key,'design-disposition']));
-  return {id,key,designDisposition:true,options:['report_defect','escalate'],
-    text:issue.title+' · 确认下一步负责人',
-    context:JSON.stringify({reason:issue.reason,design:run.design,scope:key})+
+  if(run.state!=='needs_design'||issue.kind!=='design'||run.operatorPause||run.archivedAt)return;
+  const prior=run.standingDecisions?.findLast(d=>d.interventionId===issue.id&&d.state==='applied');
+  const installed=run.maintenanceFixes?.findLast(f=>f.interventionId===issue.id&&f.reportId===prior?.requestId&&
+    prior?.outcome==='report_defect'&&f.planRev===run.plans.at(-1)?.rev&&f.candidateHead===run.candidateHead&&
+    f.attemptId===issue.attemptId&&f.taskId===issue.taskId&&f.designerThreadId===run.designerThreadId);
+  const grant=activeWindow(run);
+  const rejected=run.plans.at(-1)?.tasks.find(t=>t.id===issue.taskId)?.attempts?.findLast(a=>a.phase==='critic'&&a.reviewedRevision===run.candidateHead);
+  const auto=grant && (!prior||prior.outcome==='escalate'&&Date.parse(prior.at)<Date.parse(grant.startedAt)) &&
+    rejected?.id===issue.attemptId && rejected?.status==='finished' && rejected.accepted===false;
+  if((installed||auto) && issue.taskId && run.acceptedCandidateHead && run.candidateHead!==run.acceptedCandidateHead){
+    const key=scope(run,issue),id='decision-'+hash(JSON.stringify([key,'review-fix',installed?.release??grant.id]));
+    return {key,id,release:installed?.release,windowId:installed?undefined:grant.id,designDisposition:true,options:['plan','report_defect','escalate'],
+      previous:run.standingDecisions?.find(d=>d.requestId===id),text:installed?'复核维护结果 · 保留拒绝分支':'评估能否在原设计内自主重排',
+      context:JSON.stringify({design:run.design,reason:issue.reason,previous:prior?.note,fix:installed?.summary,review:rejected?.reason,base:run.acceptedCandidateHead})+
+      '\n若可通过现有源文件开展独立的溯源或测量任务，选择 plan，写明首任务、可编辑范围、复验和后续依赖。保留拒绝分支，从已接受基线开始，不改设计与验收要求，不将待核实信息当作已证实。仍有技术障碍选 report_defect，确需主创取舍才 escalate。只返回 JSON {"action":"plan 或 report_defect 或 escalate","note":"依据及计划要求"}'};
+  }
+  if(prior&&!(prior.outcome==='escalate'&&grant&&Date.parse(prior.at)<Date.parse(grant.startedAt)))return;
+  const key=scope(run,issue),id='decision-'+hash(JSON.stringify([key,'design-disposition',...(grant?[grant.id]:[])]));
+  const task=run.plans.at(-1)?.tasks.find(t=>t.id===issue.taskId);
+  const records=task?sources(run).map(({id,name,sha256,text})=>({id,name,sha256,text})):[];
+  return {id,key,windowId:grant?.id,designDisposition:true,options:['report_defect','escalate'],
+    text:issue.title+(prior?' · 授权后复查':' · 确认下一步负责人'),
+    context:JSON.stringify({reason:issue.reason,design:run.design,scope:key,prior:prior?.note,
+      authorizedScopes:grant?.scopes,deadline:grant?.deadline,registeredInputs:records})+
+      '\n限时权限只包括列出的范围，不能借此修改设计、放宽标准或提升额度。本轮以常驻只读权限独立核查。先查已登记原文，必要时在当前项目只读查找已有权威材料，说明路径、适用版本和仍缺的事实。不要让主创手工查找已有资料。若只是工厂不能读取现有来源或不能执行恢复，报修并写明复现路径；只将需要人做的具体取舍交给主创。'+
       '\n这是待判断的资料。Controller 只能执行已登记操作，不能自行开发、配置或提供证据。若缺失执行器或工厂能力，返回 {"action":"report_defect","note":"缺失能力、复现条件、预期结果及恢复条件"}。若缺少项目输入或需要主创取舍，返回 {"action":"escalate","note":"需要提供的资料或明确决定"}。仅回复 JSON。不得降低验收标准或声称已解决。'};
 }
 
 export function proposal(run,issue,packet,browser){
   const key=scope(run,issue);
   const task=run.plans.at(-1)?.tasks.find(t=>t.id===key.taskId);
+  const last=task?.attempts.at(-1);
+  if(issue.kind==='verification'&&run.state==='executing'&&!run.operatorPause&&!run.archivedAt&&task?.state==='transport_wait'&&
+    last?.id===issue.attemptId && last?.originalFailure?.kind==='evidence_missing'&&last.originalFailure.actorRemedy?.kind==='report'&&
+    last.originalFailure.actorRemedy.instruction?.trim()&&last.reviewedRevision&&task.candidateArtifact?.revision===last.reviewedRevision&&task.redoes<run.maxRedoes){
+    const id='decision-'+hash(JSON.stringify([key,'report-repair']));
+    return {id,key,reportRepair:true,previous:run.standingDecisions?.find(d=>d.requestId===id),options:['execute','report_defect','escalate'],
+      text:'复核报告返工 · '+task.title,context:JSON.stringify({criteria:task.criteria,review:last.reason,remedy:last.originalFailure.actorRemedy})+
+      '\n已支持 Actor 读取原候选浏览器回执及任务明确引用的历史候选回执，修订报告或在原范围修改后交 Critic 独立复评。可推进选 execute，仍缺技术条件选 report_defect，需主创取舍选 escalate。只回复 JSON {"action":"execute 或 report_defect 或 escalate","note":"依据和下一步"}'};
+  }
   if(browser?.inputReady && !run.operatorPause && !run.archivedAt){
     const id='decision-'+hash(JSON.stringify([key,'input-ready',browser]));
     return {id,key,restore:run.humanBlock.id,options:['resume','escalate'],text:issue.title+' · 原候选源码读取已通过',
@@ -106,10 +139,11 @@ export async function applyDecision(ctl,entry,m,plan){
   if(run.designerWake && (run.designerWake.threadId!==run.designerThreadId || !(Date.parse(run.designerWake.expiresAt)>Date.now()))) throw Error('自动唤醒已失效');
   if(!issue||!same(plan.key,scope(run,issue))||run.designerThreadId!==(s.boundThreadId??s.threadId)||
      run.operatorPause||run.designerWakeDisabled||run.archivedAt||(plan.designDisposition ? run.state!=='needs_design' : (plan.recovery||plan.restore) ? run.state!=='waiting'||run.humanBlock?.id!==(plan.recovery||plan.restore) : run.state!=='executing')) throw Error('阻塞或授权已变化');
+  if(plan.windowId&&activeWindow(run)?.id!==plan.windowId)throw Error('授权已变化，复查结果不执行');
   const decision=JSON.parse(m.answer);
   if(!plan.options.includes(decision.action)||typeof decision.note!=='string'||!decision.note.trim()||
      Object.keys(decision).some(k=>!['action','note'].includes(k)&&!(plan.research&&decision.action==='execute'&&k==='indices'))) throw Error('决定不在本次允许范围');
-  if(decision.action==='plan'&&!plan.release&&(!plan.designHash||plan.designHash!==hash(run.design)||!proposal(run,issue)))throw Error('设计或执行条件已变化');
+  if(decision.action==='plan'&&!plan.release&&!plan.windowId&&(!plan.designHash||plan.designHash!==hash(run.design)||!proposal(run,issue)))throw Error('设计或执行条件已变化');
   const execute=decision.action==='execute';
   let selected=plan.items;
   if(execute&&plan.research){
@@ -117,8 +151,8 @@ export async function applyDecision(ctl,entry,m,plan){
     if(!Array.isArray(ids)||!ids.length||new Set(ids).size!==ids.length||ids.some(i=>!Number.isSafeInteger(i)||i<0||i>=selected.length))throw Error('调查选择超出登记范围');
     selected=ids.map(i=>plan.items[i]);
   }
-  const input={...plan.key,requestId:plan.id,note:decision.note,...(decision.action==='plan'?{action:'plan',requireCandidateStart:true,...(plan.release?{release:plan.release}:{})}:decision.action==='resume'?{action:'resume',blockId:plan.restore,...(plan.repair?{attemptId:plan.repair}:{})}:execute?
-    {action:'execute',supplement:selected,formatBlock:plan.recovery}:{action:'disposition',outcome:decision.action,...(decision.action==='report_defect'?{evidence:issue.reason}:{})})};
+  const input={...plan.key,requestId:plan.id,note:decision.note,...(decision.action==='plan'?{action:'plan',requireCandidateStart:true,...(plan.windowId?{recoveryWindow:plan.windowId}:{}),...(plan.release?{release:plan.release}:{})}:decision.action==='resume'?{action:'resume',blockId:plan.restore,...(plan.repair?{attemptId:plan.repair}:{})}:execute?
+    {action:'execute',reportRepair:plan.reportRepair,supplement:selected,formatBlock:plan.recovery}:{action:'disposition',outcome:decision.action,...(decision.action==='report_defect'?{evidence:issue.reason}:{})})};
   const receipt=await ctl.standingAction(input,{threadId:run.designerThreadId,
     messageId:'hosted:'+ (s.providerThreadId??s.threadId)+':'+m.turnId});
   if(receipt.state!=='applied') throw Error('操作未生效');
@@ -128,6 +162,7 @@ export async function applyDecision(ctl,entry,m,plan){
   if(decision.action==='resume'&&plan.browser)return '已恢复原候选独立复评 · '+plan.browser.revision;
   if(decision.action==='resume'&&plan.repair)return '已恢复 Planner · 同一次规划请求';
   if(decision.action==='resume')return '已恢复原任务 · 等待重新交付';
+  if(execute&&plan.reportRepair)return '已交还 Actor 修订 · 保留原评审和候选';
   return execute?'已登记补证并交原 Actor 修订 · 评审结果见任务进展':decision.action==='investigate'?'已登记调查 · 阻塞仍在':'已提请主创裁决 · 阻塞仍在';
 }
 

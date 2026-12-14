@@ -184,5 +184,38 @@ test('live workbench grants and revokes without an external prompt, other caller
    await p.reload();
    await post(p.getByRole('button',{name:'撤销授权'}));
    assert.ok(ctl.get(run.id).authorityWindow.revokedAt);
+   await p.locator('.grant-open').click();
+   await post(p.getByRole('button',{name:'确认授权'}));
+   assert.deepEqual(ctl.get(run.id).authorityWindow.scopes,[]);
+   await p.getByText('值守中 · 无额外权限',{exact:false}).waitFor();
  }finally{await browser.close();server.closeAllConnections();server.close();ctl.close()}
+});
+
+test('new feature starts with a name, survives refresh and first submission binds Designer',{skip:!process.env.FACTORY_TEST_CHROME},async t=>{
+ const {SessionManager}=await import('../src/session-manager.mjs');
+ const {mkdtempSync,rmSync}=await import('node:fs');
+ const directory=mkdtempSync((await import('node:os')).tmpdir()+'/feature-');
+ const manager=new SessionManager({directory,model:'fake',open:()=>({notify(){},close(){},async request(method){if(method==='thread/start')return {thread:{id:randomUUID()}};return {};}})});
+ const ctl=openController(':memory:',Object.assign(async()=>{throw Error('unexpected model call')},{available:()=>true}));
+ const server=serveFactory(ctl,{list:()=>[]},{sessionManager:manager,factoryIdentity:{owner:randomUUID()}});
+ await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
+ const b=await createRequire(import.meta.url)(process.env.FACTORY_TEST_PLAYWRIGHT).chromium.launch({executablePath:process.env.FACTORY_TEST_CHROME});
+ t.after(async()=>{await b.close();server.close();manager.close();ctl.close();rmSync(directory,{recursive:true,force:true});});
+ const page=await b.newPage();page.setDefaultTimeout(4000);
+ page.on('pageerror',e=>console.error(e.message));
+ const home='http://127.0.0.1:'+server.address().port;
+ await page.goto(home);await page.waitForSelector('.registry');
+ await page.click('#create');await page.fill('#create-feature input','新场景');
+ await page.click('#create-feature button[type=submit]');
+ await page.waitForSelector('.hosted-frame');await page.reload();
+ await page.frameLocator('.hosted-frame').locator('#draft').waitFor();
+ assert.equal(ctl.list().length,0);
+ await page.goto(home);await page.getByText('新场景',{exact:true}).click();
+ await page.getByRole('button',{name:'提交设计',exact:true}).click();
+ await page.fill('#design','# 设计\n- SC-1 输出对照');
+ await page.click('#submitForm button[type=submit]');
+ await page.waitForFunction(()=>location.search.startsWith('?run=')||document.querySelector('#submitError').textContent);
+ assert.equal(ctl.list().length,1,await page.textContent('#submitError'));
+ assert.equal(manager.list()[0].runId,ctl.list()[0].id);
+ assert.equal(ctl.list()[0].designRev,1);
 });
