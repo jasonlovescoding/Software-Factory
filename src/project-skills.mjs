@@ -25,11 +25,11 @@ export function loadProjectSkills(filename) {
   const manifest=realpathSync(filename);
   const root=dirname(manifest);
   const config=JSON.parse(readFileSync(manifest,'utf8').replace(/^\uFEFF/,''));
-  if(!Array.isArray(config.skills) || config.skills.length>24) throw new Error('Expected at most 24 project skills');
+  if(!Array.isArray(config.skills)) throw new Error('Expected a project skills array');
   const ids=new Set();
   return config.skills.map(({id,summary,file,sections:selection})=>{
     if(typeof id!=='string' || !/^[a-z0-9][a-z0-9-]{0,59}$/.test(id) || ids.has(id) ||
-        typeof summary!=='string' || !summary.trim() || summary.length>240 || typeof file!=='string' ||
+        typeof summary!=='string' || !summary.trim() || typeof file!=='string' ||
         isAbsolute(file) || file.split(/[\\/]/).some(part=>part==='..')) throw new Error('Invalid project skill registration');
     ids.add(id);
     const path=realpathSync(resolve(root,file));
@@ -43,10 +43,9 @@ export function loadProjectSkills(filename) {
     for(const role of roles) {
       const names=selection[role];
       if(names===undefined) continue;
-      if(!Array.isArray(names) || !names.length || names.length>4 || new Set(names).size!==names.length ||
+      if(!Array.isArray(names) || !names.length || new Set(names).size!==names.length ||
           !names.every(name=>parsed.has(name))) throw new Error('Unknown or repeated skill section: '+id+' / '+role);
       const content=names.map(name=>parsed.get(name).join('\n').trimEnd()).join('\n\n');
-      if(content.length>5000) throw new Error('Skill excerpts exceed 5000 characters: '+id+' / '+role);
       byRole[role]={id,file,sha256:digest(text),sections:names,content};
     }
     if(!Object.keys(byRole).length) throw new Error('Skill needs an Actor or Critic section: '+id);
@@ -59,13 +58,12 @@ export function mountProjectSkills(catalog,selection) {
   if(!selection || typeof selection!=='object' || Array.isArray(selection) ||
      Object.keys(selection).some(role=>!roles.includes(role))) throw new Error('Invalid task skill roles');
   return Object.fromEntries(Object.entries(selection).map(([role,ids])=>{
-    if(!Array.isArray(ids) || ids.length>2 || new Set(ids).size!==ids.length) throw new Error('Select at most two distinct skills per role');
+    if(!Array.isArray(ids) || new Set(ids).size!==ids.length) throw new Error('Select distinct skills per role');
     const mounted=ids.map(id=>{
       const skill=catalog.find(item=>item.id===id)?.byRole[role];
       if(!skill) throw new Error('Skill is not registered for '+role+': '+String(id).slice(0,60));
       return skill;
     });
-    if(mounted.reduce((n,skill)=>n+skill.content.length,0)>7000) throw new Error('Task skill excerpts exceed 7000 characters');
     return [role,mounted];
   }));
 }

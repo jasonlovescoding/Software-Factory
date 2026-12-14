@@ -86,7 +86,7 @@ test('queued Actor accepts modification without replanning or starting blocked d
   } finally {ctl.close();}
 });
 
-test('modification aborts running Actor and discards a late report without showing Critic the modification',async()=>{
+test('modification aborts running Actor and discards a late report and sends the modification to the next Critic',async()=>{
   let announce,release;
   const started=new Promise(resolve=>{announce=resolve;});
   const late=new Promise(resolve=>{release=resolve;});
@@ -94,7 +94,8 @@ test('modification aborts running Actor and discards a late report without showi
   const runner=Object.assign(async(phase,context,_provider,{signal})=>{
     if(phase==='planner') return {plan:'Plan',tasks:[spec]};
     if(phase==='critic') {
-      assert.deepEqual(context.userFeedback ?? [],[]);
+      assert.deepEqual((context.userFeedback ?? []).map(item=>[item.action,item.note]),
+        reviews===0 ? [] : [['modification','Fix the west edge']]);
       reviews++;
       return {reason:reviews===1 ? 'Try again' : 'Looks aligned',accepted:reviews>1};
     }
@@ -183,6 +184,6 @@ test('steering cancels the HTTP transport instead of treating it as a timeout',a
   const result=runners.run('actor',{},'deepseek',{signal:controller.signal});
   const observed=await ready;
   controller.abort();
-  await assert.rejects(result,error=>error.name==='AbortError');
+  await assert.rejects(result,error=>error.diagnostic?.code==='http-cancelled');
   assert.equal(observed.aborted,true);
 });

@@ -24,6 +24,17 @@
   },
   "models": [
     {
+      "id": "astra63",
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "poolOnly": true,
+      "ticketIds": {
+        "medium": "codex-api-7330bfd1dc0cb895d2c0",
+        "low": "codex-api-abce272d1fb11d7005e4"
+      }
+    },
+    {
       "id": "astra",
       "provider": "codex",
       "model": "gpt-6.2-astra",
@@ -41,7 +52,11 @@
       "model": "deepseek-flash",
       "label": "DeepSeek Flash",
       "defaultEffortLabel": "不思考",
-      "optionalEfforts": ["low", "high", "max"]
+      "optionalEfforts": [
+        "low",
+        "high",
+        "max"
+      ]
     },
     {
       "id": "sf-deepseek",
@@ -54,15 +69,32 @@
       "provider": "siliconflow",
       "model": "zai-org/GLM-5.3-Flash",
       "label": "GLM-5.3 Flash",
-      "optionalEfforts": ["low", "high", "max"],
-      "experimentalEfforts": ["low", "high", "max"]
+      "optionalEfforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "experimentalEfforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "id": "siliconflow-api-cd680c8d5b395e742c84",
+      "provider": "siliconflow",
+      "model": "Qwen/Qwen3.8-27B",
+      "label": "Qwen3.8 27B",
+      "poolOnly": true,
+      "defaultEffortLabel": "不思考"
     },
     {
       "id": "sf-qwen35",
       "provider": "siliconflow",
       "model": "Qwen/Qwen3.5-35B-A3B",
       "label": "Qwen3.5 35B A3B",
-      "poolOnly": true
+      "poolOnly": true,
+      "defaultEffortLabel": "不思考"
     },
     {
       "id": "sf-qwen",

@@ -15,7 +15,7 @@ test('chat CLI previews without writing, submits files, and appends a design rev
   const dir=await mkdtemp(join(tmpdir(),'factory-cli-'));
   const doc=join(dir,'设计.md'), evidence=join(dir,'复验证据.md');
   const ctl=openController(':memory:',()=>{});
-  const server=serveFactory(ctl,{list:()=>[]});
+  const server=serveFactory(ctl,{list:()=>[]},{confirmOperator:async()=>true});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const args=['--port',String(server.address().port),'--doc',doc,'--evidence',evidence];
   const invoke=async(...extra)=>JSON.parse((await execute(process.execPath,[command,...args,...extra])).stdout);
@@ -35,6 +35,24 @@ test('chat CLI previews without writing, submits files, and appends a design rev
     assert.equal(changed.title,'Design from chat');
     assert.equal(ctl.get(first.id).state,'superseded');
     await assert.rejects(invoke('--feature',first.id,'--submit'),/最新设计/);
+  } finally {
+    await new Promise(resolve=>server.close(resolve));
+    ctl.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('first design via bound Designer uses the protected endpoint',async()=>{
+  const thread='00000000-0000-7000-8000-000000000099';
+  const ctl=openController(':memory:',()=>{},{designerTitles:new Map([[thread,'Test Designer']])});
+  const server=serveFactory(ctl,{list:()=>[]},{factoryIdentity:{owner:thread},confirmOperator:async()=>true});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const dir=await mkdtemp(join(tmpdir(),'factory-owner-'));
+  try {
+    const doc=join(dir,'design.md');
+    await writeFile(doc,'# First design\nVerify first design.');
+    const {stdout}=await execute(process.execPath,[command,'--port',String(server.address().port),'--designer',thread,'--doc',doc,'--submit']);
+    assert.equal(ctl.get(JSON.parse(stdout).id).designerThreadId,thread);
   } finally {
     await new Promise(resolve=>server.close(resolve));
     ctl.close();

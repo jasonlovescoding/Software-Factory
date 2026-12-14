@@ -22,10 +22,11 @@ function regular(root,path) {
 
 export function createCandidateBuild(workspace,config,editable,runCommand=execFileSync) {
   if (!config) return;
-  const {codex,script,scriptSha256,outputs,normalizeLf=[],dependencies=[]}=config;
+  const {codex,script,scriptSha256,outputs,normalizeLf=[],dependencies=[],timeoutSeconds}=config;
   if (typeof codex!=='string' || (codex!=='codex' && !isAbsolute(codex)) || !safePath(script) || !/^[a-f0-9]{64}$/.test(scriptSha256) ||
-      !Array.isArray(outputs) || !outputs.length || outputs.length>16 || !Array.isArray(normalizeLf) ||
-      !Array.isArray(dependencies) || dependencies.length>8 ||
+      !Array.isArray(outputs) || !outputs.length || !Array.isArray(normalizeLf) ||
+      !Array.isArray(dependencies) ||
+      (timeoutSeconds!==undefined && (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds<=0 || timeoutSeconds*1000>0x7fff_ffff)) ||
       ![...outputs,...normalizeLf].every(safePath) ||
       new Set([...outputs,...normalizeLf,script,...editable].map(path=>path.toLowerCase())).size!==
         outputs.length+normalizeLf.length+1+editable.length ||
@@ -41,7 +42,9 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
     return env;
   }
 
-  function preflight({probe=true}={}) {
+  const projectDeadline=()=>timeoutSeconds===undefined ? Infinity : performance.now()+timeoutSeconds*1000;
+
+  function preflight({probe=true,deadline=projectDeadline()}={}) {
     const executable=process.env.FACTORY_BUILD_CODEX_EXECUTABLE || codex;
     if(executable!=='codex' && !isAbsolute(executable)) throw buildInfrastructure('runtime','固定构建运行时需使用绝对路径或 codex');
     try {
@@ -61,7 +64,7 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
     }
     try {
       const bytes=execFileSync('git',['-C',workspace,'show','HEAD:'+script],{
-        windowsHide:true,timeout:5000,maxBuffer:128*1024,stdio:'pipe',env:buildEnv(),
+        windowsHide:true,timeout:buildRemaining(deadline),maxBuffer:128*1024,stdio:'pipe',env:buildEnv(),
       });
       if(buildHash(bytes)!==scriptSha256) throw Error();
     } catch {
@@ -70,7 +73,7 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
     if(probe) {
       try {
         runCommand(executable,[...commandArgs,'--version'],{
-          cwd:workspace,env:buildEnv(),timeout:10000,windowsHide:true,stdio:'pipe',
+          cwd:workspace,env:buildEnv(),timeout:buildRemaining(deadline),windowsHide:true,stdio:'pipe',
         });
       } catch {
         throw buildInfrastructure('runtime','固定构建的 Codex CLI / MXC 没能启动 Node。检查运行时后重试。');
@@ -79,15 +82,23 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
     return executable;
   }
 
-  const build=changes=>{
-    const executable=preflight({probe:false});
+  function buildRemaining(deadline) {
+    if(deadline===Infinity) return undefined;
+    const remaining=Math.ceil(deadline-performance.now());
+    if(remaining<=0) throw buildInfrastructure('timeout','固定构建超过总时限');
+    return remaining;
+  }
+
+  const build=(changes,{expiresAt=Infinity}={})=>{
+    const deadline=Math.min(expiresAt,projectDeadline());
+    const executable=preflight({probe:false,deadline});
     let staging;
     let phase='staging';
     const env=buildEnv();
     try {
       staging=mkdtempSync(join(dirname(workspace),'.factory-build-'));
       execFileSync('git',['-C',workspace,'-c','core.autocrlf=false','checkout-index','--all','--prefix='+staging.replaceAll('\\','/')+'/'],{
-        timeout:30000,windowsHide:true,stdio:'pipe',env,
+        timeout:buildRemaining(deadline),windowsHide:true,stdio:'pipe',env,
       });
       if(buildHash(readFileSync(regular(staging,script).full))!==scriptSha256) throw new Error('Registered build script hash changed');
       const originals=new Map(outputs.map(path=>{
@@ -109,7 +120,7 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
       }
       phase='build';
       runCommand(executable,[...commandArgs,script],{
-        cwd:staging,env,timeout:60000,windowsHide:true,stdio:'pipe',
+        cwd:staging,env,timeout:buildRemaining(deadline),windowsHide:true,stdio:'pipe',
       });
       phase='outputs';
       let total=0;
@@ -126,6 +137,8 @@ export function createCandidateBuild(workspace,config,editable,runCommand=execFi
       });
       return {generated,build:{exitCode:0,script,scriptSha256,files}};
     } catch(error) {
+      if(error.code==='candidate-build-infrastructure') throw error;
+      if(error.code==='ETIMEDOUT') throw buildInfrastructure('timeout','固定构建超过总时限');
       if(phase==='staging') throw buildInfrastructure('staging','固定构建无法准备暂存目录或已登记的输入依赖。');
       if(phase==='build' && (typeof error.status!=='number' ||
           /windows sandbox failed|provisioning service|client approval request failed|sandbox initialization failed/i.test(String(error.stderr ?? '')))) {

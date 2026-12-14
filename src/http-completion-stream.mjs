@@ -1,3 +1,4 @@
+import {executionLimits} from './execution-limits.mjs';
 export async function readCompletionStream(response,{signal,onFrame,onContent}) {
   if(!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
     throw new Error('缺少 SSE 响应');
@@ -14,7 +15,7 @@ export async function readCompletionStream(response,{signal,onFrame,onContent}) 
       signal.throwIfAborted();
       if(done) break;
       total+=value.byteLength;
-      if(total>12*1024*1024) throw new Error('SSE 响应超出读取上限');
+      if(total>executionLimits.streamBytes) throw new Error('SSE 响应超出读取上限');
       buffer+=decoder.decode(value,{stream:true});
       let boundary;
       while((boundary=/\r?\n\r?\n/.exec(buffer))) {
@@ -37,7 +38,6 @@ export async function readCompletionStream(response,{signal,onFrame,onContent}) 
           if(finish) throw new Error('完成后收到额外正文');
           if(!seenContent && content.trim()) { seenContent=true;onContent(); }
           answer+=content;
-          if(answer.length>256*1024) throw new Error('SSE 正文超出读取上限');
         }
         if(choice.finish_reason) finish=choice.finish_reason;
       }

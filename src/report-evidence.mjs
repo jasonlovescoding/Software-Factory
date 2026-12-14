@@ -1,3 +1,4 @@
+import {executionLimits,operationTimeout} from './execution-limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
@@ -8,7 +9,7 @@ export const evidenceHash=bytes=>createHash('sha256').update(bytes).digest('hex'
 
 function git(repo,args) {
   return execFileSync('git',['-C',repo,...args],{
-    timeout:10000,maxBuffer:4*1024*1024,windowsHide:true,stdio:['ignore','pipe','pipe'],
+    timeout:operationTimeout(executionLimits.gitTimeoutMs),maxBuffer:executionLimits.reportGitBufferBytes,windowsHide:true,stdio:['ignore','pipe','pipe'],
   });
 }
 
@@ -21,8 +22,8 @@ function blobAt(repo,revision,path) {
 
 export function registerReferences(input,{repo,revision,source}) {
   if (input===undefined) return [];
-  if (!Array.isArray(input) || input.length>4 || !repo || !/^[a-f0-9]{40}$/.test(revision)) {
-    throw new Error('报告最多引用四项已登记 Git 候选产物');
+  if (!Array.isArray(input) || !repo || !/^[a-f0-9]{40}$/.test(revision)) {
+    throw new Error('报告引用须指向已登记的 Git 候选产物');
   }
   return input.map(ref=>{
     const {path,start,end}=ref ?? {};
@@ -34,13 +35,13 @@ export function registerReferences(input,{repo,revision,source}) {
       if(start!==undefined || end!==undefined) throw new Error('图片引用不能带行范围');
       return {...base,kind:'image'};
     }
-    if(!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<1 || end<start || end-start>=40) {
-      throw new Error('文本引用须登记不超过 40 行的有效范围');
+    if(!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<1 || end<start) {
+      throw new Error('文本引用须登记有效行范围');
     }
     const lines=new TextDecoder('utf-8',{fatal:true}).decode(bytes).split(/\r?\n/);
     if(end>lines.length || lines.slice(start-1,end).join('\n').includes('\0')) throw new Error('引用范围超出文本');
     const excerpt=lines.slice(start-1,end).join('\n');
-    if(Buffer.byteLength(excerpt)>3000) throw new Error('单个引用片段超过 3000 字节');
+    if(Buffer.byteLength(excerpt)>executionLimits.referenceExcerptBytes) throw new Error('单个引用片段超过 '+executionLimits.referenceExcerptBytes+' 字节');
     return {...base,kind:'text',start,end,excerpt};
   });
 }
@@ -61,7 +62,7 @@ export function reviewReferences(task) {
 export function registerReportEvidence(profile,repo) {
   if(!profile || !repo || !/^[a-f0-9]{40}$/.test(profile.revision) ||
       git(repo,['rev-parse','--verify',profile.revision+'^{commit}']).toString('utf8').trim()!==profile.revision ||
-      !Array.isArray(profile.items) || !profile.items.length || profile.items.length>24) {
+      !Array.isArray(profile.items) || !profile.items.length || profile.items.length>executionLimits.projectEvidenceItems) {
     throw new Error('报告证据清单需要完整 Git 提交和 1–24 项文本摘录');
   }
   const ids=new Set();

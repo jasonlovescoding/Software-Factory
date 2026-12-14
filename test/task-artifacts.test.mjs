@@ -2,6 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openController } from '../src/controller.mjs';
 import { serveFactory } from '../src/server.mjs';
+import {describeTaskState,taskDisplayState,canGiveTaskFeedback,featureStatus} from '../src/task-artifacts.mjs';
+
+test('feature status follows executable paths and accepted Audit without consulting a model',()=>{
+  const run={state:'executing',interventions:[{taskId:'blocked'}],plans:[{tasks:[
+    {id:'blocked',state:'build_wait'},
+    {id:'downstream',state:'ready',deps:['blocked']},
+    {id:'independent',state:'ready',deps:[]},
+  ]}]};
+  assert.deepEqual(featureStatus(run),{status:'partially blocked',blockedTasks:1});
+  const independent=run.plans[0].tasks[2];
+  independent.state='accepted';
+  assert.deepEqual(featureStatus(run),{status:'fully blocked',blockedTasks:1});
+  independent.state='acting';
+  independent.attempts=[{phase:'actor',status:'running'}];
+  assert.equal(featureStatus({...run,state:'waiting'}).status,'partially blocked');
+  independent.attempts[0].status='interrupted';
+  assert.equal(featureStatus({...run,state:'waiting'}).status,'fully blocked');
+  assert.equal(featureStatus({state:'planning',plans:[]}).status,'running');
+  assert.equal(featureStatus({state:'needs_design',plans:[]}).status,'fully blocked');
+  assert.equal(featureStatus({state:'audit',plans:[]}).status,'fully blocked');
+  assert.equal(featureStatus({state:'merge_blocked',audit:{accepted:true}}).status,'finished');
+});
 
 test('Actor and Critic share an immutable task brief; Planner receives terminal post-mortem only',async()=>{
   let original, reviews=0, terminal;
@@ -26,7 +48,7 @@ test('Actor and Critic share an immutable task brief; Planner receives terminal 
     return {report:'Artifact'};
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
-  const server=serveFactory(ctl,{list:()=>[]});
+  const server=serveFactory(ctl,{list:()=>[]},{confirmOperator:async()=>true});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const run=ctl.submit({title:'Artifact flow',design:'Check evidence',maxRedoes:2});
@@ -62,4 +84,49 @@ test('late review remains attached to the explicitly identified Actor delivery',
   const [first,second]=taskDeliveries(task);
   assert.equal(first.review.id,'late-review');
   assert.equal(second.review,undefined);
+});
+
+test('DAG keeps the dispatched phase across delivery and rejection until the next dispatch',()=>{
+  const task={id:'gate-grounding',state:'ready',deps:[],attempts:[]};
+  const review={...task,id:'review',state:'submitted',attempts:[{phase:'actor',status:'finished'}]};
+  const plan={tasks:[task,review]};
+  const run={plans:[plan],state:'executing',interventions:[]};
+
+  assert.equal(taskDisplayState(task,plan.tasks,run),'pending');
+  assert.deepEqual(describeTaskState(review,run),{state:'actor running',detail:'Actor 已交付'});
+  assert.equal(taskDisplayState({...task,state:'acting'},plan.tasks,run),'pending');
+  assert.equal(taskDisplayState({...review,state:'reviewing'},plan.tasks,run),'actor running');
+  assert.equal(taskDisplayState({...task,infrastructureRetry:true},plan.tasks,run),'retrying');
+  assert.equal(taskDisplayState({...task,state:'ready',deps:[review.id]},plan.tasks,run),'pending');
+
+  const acting={...task,state:'acting',infrastructureRetry:true,attempts:[...task.attempts,{phase:'actor',status:'running'}]};
+  const reviewing={...review,state:'reviewing',attempts:[...review.attempts,{phase:'critic',status:'running'}]};
+  assert.equal(taskDisplayState(acting,plan.tasks,run),'actor running');
+  assert.equal(taskDisplayState(reviewing,plan.tasks,run),'critic running');
+  const rejected={...reviewing,state:'ready',attempts:[...review.attempts,{phase:'critic',status:'finished',accepted:false}]};
+  assert.deepEqual(describeTaskState(rejected,run),{state:'critic running',detail:'Critic 已退回'});
+  assert.deepEqual(describeTaskState({...rejected,attempts:[...rejected.attempts,
+    {phase:'actor',status:'error',requestDispatched:false}]},run),{state:'critic running',detail:'Critic 已退回'});
+  assert.equal(taskDisplayState({...rejected,state:'acting',attempts:[...rejected.attempts,{phase:'actor',status:'running'}]},plan.tasks,run),'actor running');
+
+  run.state='waiting';
+  run.interventions=[{taskId:'other-task',severity:'error'}];
+  assert.equal(taskDisplayState(task,plan.tasks,run),'pending');
+  assert.equal(taskDisplayState(review,plan.tasks,run),'actor running');
+  assert.equal(taskDisplayState(acting,plan.tasks,run),'actor running');
+  assert.equal(taskDisplayState({id:'other-task',state:'ready'},plan.tasks,run),'blocked');
+  assert.equal(taskDisplayState({...task,state:'accepted'},plan.tasks,run),'approved');
+  run.state='needs_design';
+  run.interventions=[{kind:'design',severity:'error'}];
+  assert.equal(taskDisplayState(task,plan.tasks,run),'pending');
+  run.state='audit';
+  run.interventions=[{kind:'audit',severity:'warning'}];
+  assert.equal(taskDisplayState({id:'audit',state:'audit'},plan.tasks,run),'blocked');
+
+  run.state='executing';
+  assert.equal(canGiveTaskFeedback(run,plan,task,'modification'),true);
+  assert.equal(canGiveTaskFeedback(run,plan,review,'escalation'),true);
+  assert.equal(canGiveTaskFeedback(run,plan,review,'modification'),false);
+  run.state='waiting';
+  assert.equal(canGiveTaskFeedback(run,plan,task,'modification'),false);
 });

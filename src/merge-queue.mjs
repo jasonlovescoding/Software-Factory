@@ -1,8 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
+import { watch } from 'node:fs';
 import { join } from 'node:path';
 
+const queueFile='factory-merge-queue.sqlite';
+
 export function createMergeQueue(commonDirectory,branch) {
-  const db=new DatabaseSync(join(commonDirectory,'factory-merge-queue.sqlite'));
+  const db=new DatabaseSync(join(commonDirectory,queueFile));
   db.exec(`PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS merge_queue(
       seq INTEGER PRIMARY KEY, branch TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -45,5 +48,24 @@ export function createMergeQueue(commonDirectory,branch) {
     const record=db.prepare('SELECT body FROM merge_receipts WHERE branch=? AND revision=?').get(branch,revision);
     return record ? JSON.parse(record.body) : undefined;
   }
-  return {enqueue,head,guard,remove,complete,receipt,close:()=>db.close()};
+  function subscribe(observer) {
+    let headId=head()?.id;
+    let watcher;
+    try {
+      watcher=watch(commonDirectory,{persistent:false},(_event,name)=>{
+        if(name && !name.startsWith(queueFile)) return;
+        let current;
+        try { current=head()?.id; }
+        catch { return; } // The shared database may be busy during an update.
+        if(current===headId) return;
+        headId=current;
+        observer();
+      });
+      watcher.on('error',()=>watcher.close());
+    } catch {
+      // The DAG reconciliation timer also checks the shared queue.
+    }
+    return ()=>watcher?.close();
+  }
+  return {enqueue,head,guard,remove,complete,receipt,subscribe,close:()=>db.close()};
 }

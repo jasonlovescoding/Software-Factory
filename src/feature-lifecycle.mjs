@@ -1,3 +1,4 @@
+import {executionLimits,operationTimeout} from './execution-limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -10,7 +11,7 @@ import { deliveryMarkdown, failureReport, taskDeliveries } from './task-artifact
 
 function git(cwd,...args) {
   return execFileSync('git',['-C',cwd,'-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],{
-    encoding:'utf8',windowsHide:true,timeout:20000,stdio:['ignore','pipe','pipe'],
+    encoding:'utf8',windowsHide:true,timeout:operationTimeout(executionLimits.gitTimeoutMs),stdio:['ignore','pipe','pipe'],
   }).trim();
 }
 
@@ -64,7 +65,11 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
     return {branch:mainBranch,base:git(main,'rev-parse','HEAD'),revision};
   }
 
-  function checkMerge({branch,base,revision}) {
+  function checkMerge({branch,base,revision,featureRevision}) {
+    if(featureRevision && featureRevision!==revision) {
+      const parents=git(main,'show','-s','--format=%P',revision);
+      if(parents!==base+' '+featureRevision) throw Error('集成提交父版本与主分支或验收候选不符');
+    }
     const current=captureCandidateBase(main);
     if (current.branch!==branch || current.baseline!==base) throw new Error('主分支已移动，需要重新核对合入候选');
     try { git(main,'merge-base','--is-ancestor',base,revision); }
@@ -290,6 +295,7 @@ export function createFeatureLifecycle({feature,main,root,browserEvidence,regres
   }
 
   return {fingerprint,taskCheckout,target,checkMerge,seal,collect,prepare,publishRepair,
+    subscribeMergeQueue:queue.subscribe,
     drop:id=>queue.remove(id),
     complete:(id,revision,summary)=>queue.complete(id,revision,summary),
     close:()=>queue.close(),

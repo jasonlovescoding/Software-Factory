@@ -1,9 +1,11 @@
+import {executionLimits,operationTimeout,withOperationDeadline} from './execution-limits.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve, sep } from 'node:path';
+import { parseBrowserEvidenceProfile, captureBrowserSteps, validBrowserScreenshotName } from './browser-evidence.mjs';
 
 const origin='https://factory-preview.invalid';
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -18,12 +20,12 @@ function validPath(path) {
     path.split('/').every(part=>part && part!=='.' && part!=='..') && Object.hasOwn(media,extname(path));
 }
 function git(repo,args,encoding) {
-  return execFileSync('git',['-C',repo,...args],{encoding,timeout:10000,maxBuffer:25*1024*1024,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  return execFileSync('git',['-C',repo,...args],{encoding,timeout:operationTimeout(executionLimits.gitTimeoutMs),maxBuffer:25*1024*1024,windowsHide:true,stdio:['ignore','pipe','pipe']});
 }
 
 export function readStaticCommit(repo,revision,paths) {
   if(!sha.test(revision) || git(repo,['rev-parse','--verify',revision+'^{commit}'],'utf8').trim()!==revision) throw Error('Require exact Git commit SHA');
-  if(!Array.isArray(paths) || !paths.length || paths.length>750 || !paths.every(validPath) || new Set(paths).size!==paths.length) throw Error('Invalid static allowlist');
+  if(!Array.isArray(paths) || !paths.length || !paths.every(validPath) || new Set(paths).size!==paths.length) throw Error('Invalid static allowlist');
   const blobs=new Map();
   let total=0;
   for(const path of paths) {
@@ -32,18 +34,29 @@ export function readStaticCommit(repo,revision,paths) {
     if(!object || record.slice(record.indexOf('\t')+1)!==path+'\0') throw Error('Path is not a regular committed file: '+path);
     const content=git(repo,['cat-file','blob',object]);
     total+=content.length;
-    if(total>400*1024*1024) throw Error('Static package exceeds limit');
+    if(total>executionLimits.browserPackageBytes) throw Error('Static package exceeds limit');
     blobs.set(path,content);
   }
   return blobs;
 }
 
-export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser,signal}) {
+export async function captureStaticCommit({chromium,chrome,repo,revision,paths,entry,query='',selector,receipt,output,expectedVersion,verifyBrowser,evidenceOverlay,evidenceId,signal,expiresAt}) {
+  if(expiresAt===undefined) {
+    const budget=executionLimits.browserReplayTimeoutMs;
+    expiresAt=performance.now()+budget;
+    signal=AbortSignal.any([signal,AbortSignal.timeout(budget)].filter(Boolean));
+  }
+  const remaining=()=>{
+    signal?.throwIfAborted();
+    const milliseconds=Math.ceil(expiresAt-performance.now());
+    if(milliseconds<=0) throw Error('Browser verification exceeded its time budget');
+    return milliseconds;
+  };
   signal?.throwIfAborted();
   const hasProvenance=receipt?.kind==='baseline-replay' ? Boolean(receipt.label) : Boolean(receipt?.attemptId && receipt.taskId);
   if(!validPath(entry) || !paths.includes(entry) || typeof selector!=='string' || selector.length>128 ||
      !hasProvenance || receipt.revision!==revision) throw Error('Require registered entry, selector and matching evidence provenance');
-  const blobs=readStaticCommit(repo,revision,paths);
+  const blobs=withOperationDeadline(expiresAt,()=>readStaticCommit(repo,revision,paths));
   const target=resolve(output);
   const source=await realpath(repo);
   if(normalize(target).toLowerCase()===normalize(source).toLowerCase() ||
@@ -56,7 +69,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
     signal?.throwIfAborted();
     context=await chromium.launchPersistentContext(join(parent,'profile'),{
       executablePath:chrome,chromiumSandbox:true,headless:true,offline:true,serviceWorkers:'block',acceptDownloads:false,
-      viewport:{width:1280,height:800},timeout:15000,args:['--disable-background-networking','--no-first-run'],
+      viewport:{width:1280,height:800},timeout:remaining(),args:['--disable-background-networking','--no-first-run'],
     });
     signal?.throwIfAborted();
     const browserVersion=await context.newCDPSession(context.pages()[0]).then(session=>session.send('Browser.getVersion'));
@@ -64,6 +77,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
     // Fail if the installed browser cannot provide WebSocket interception.
     await context.routeWebSocket('**/*',socket=>socket.close());
     const blocked=[];
+    const diagnostics={consoleCount:0,errorCount:0,pageErrorCount:0,blockedRequestCount:0,console:[],pageErrors:[]};
     const served=new Map();
     await context.route('**/*',async route=>{
       const request=route.request();
@@ -72,7 +86,8 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
       try {path=decodeURIComponent(url.pathname.slice(1));} catch {}
       const body=url.origin===origin && request.method()==='GET' && validPath(path) ? blobs.get(path) : undefined;
       if(!body) {
-        if(blocked.length<30) blocked.push(url.origin===origin?{kind:'unlisted-path'}:{kind:'outside-origin',protocol:url.protocol});
+        diagnostics.blockedRequestCount++;
+        if(blocked.length<executionLimits.browserDiagnosticSamples) blocked.push(url.origin===origin?{kind:'unlisted-path'}:{kind:'outside-origin',protocol:url.protocol});
         return route.abort('blockedbyclient');
       }
       served.set(path,digest(body));
@@ -82,18 +97,36 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
       }});
     });
     const page=context.pages()[0];
+    page.on('console',message=>{
+      diagnostics.consoleCount++;
+      if(message.type()==='error' || message.type()==='assert') diagnostics.errorCount++;
+      if(diagnostics.console.length<executionLimits.browserDiagnosticSamples) diagnostics.console.push({level:message.type(),text:message.text().slice(0,executionLimits.browserDiagnosticCharacters)});
+    });
+    page.on('pageerror',error=>{
+      diagnostics.pageErrorCount++;
+      if(diagnostics.pageErrors.length<executionLimits.browserDiagnosticSamples) diagnostics.pageErrors.push({name:String(error.name).slice(0,executionLimits.browserDiagnosticCharacters),message:String(error.message).slice(0,executionLimits.browserDiagnosticCharacters)});
+    });
     const url=new URL('/'+entry.split('/').map(encodeURIComponent).join('/'),origin);
     url.search=query;
-    await page.goto(url.href,{timeout:18000,waitUntil:'domcontentloaded'});
-    await page.locator(selector).first().waitFor({state:'visible',timeout:15000});
-    const evidence=verifyBrowser ? await verifyBrowser(page) : undefined;
-    const image=await page.screenshot({timeout:12000});
+    await page.goto(url.href,{timeout:remaining(),waitUntil:'domcontentloaded'});
+    await page.locator(selector).first().waitFor({state:'visible',timeout:remaining()});
+    const evidence=verifyBrowser ? await verifyBrowser(page,remaining) : undefined;
     await mkdir(target,{recursive:true});
-    await writeFile(join(target,'frame.png'),image,{flag:'wx'});
+    const saveScreenshot=async(file,bytes)=>{
+      if(bytes.length>executionLimits.browserScreenshotBytes) throw Error('Browser screenshot exceeds size limit');
+      await writeFile(join(target,file),bytes,{flag:'wx'});
+      return {file,sha256:digest(bytes)};
+    };
+    const screenshot=await saveScreenshot('frame.png',await page.screenshot({timeout:remaining()}));
+    const observed=evidenceOverlay ? await captureBrowserSteps(page,evidenceOverlay.steps,
+      (name,bytes)=>saveScreenshot('frame-'+name+'.png',bytes),signal,remaining) : undefined;
+    signal?.throwIfAborted();
     const result={revision,receipt,browser:browserVersion.product,entry,query,selector,staticFiles:[...served],
-      screenshot:{file:'frame.png',sha256:digest(image)},evidence,blocked};
-    await writeFile(join(target,'receipt.json'),JSON.stringify(result,null,2),{flag:'wx'});
-    return result;
+      transport:'offline-routed-https',screenshot,evidence,blocked,diagnostics,
+      ...(evidenceId ? {evidenceId} : {}),...(observed ? {overlaySha256:evidenceOverlay.sha256,...observed} : {})};
+    const receiptJSON=JSON.stringify(result,null,2);
+    await writeFile(join(target,'receipt.json'),receiptJSON,{flag:'wx'});
+    return {...result,receiptSha256:digest(receiptJSON)};
   } finally {
     signal?.removeEventListener('abort',abort);
     await context?.close();
@@ -101,7 +134,7 @@ export async function captureStaticCommit({chromium,chrome,repo,revision,paths,e
   }
 }
 
-export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile}) {
+export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile,evidenceProfile}) {
   if (!profile || typeof profile!=='object' || Array.isArray(profile) || !Object.keys(profile).length) {
     throw Error('Browser profile requires policies keyed by task ID');
   }
@@ -112,40 +145,51 @@ export function createStaticBrowserVerifier({chromium,chrome,repo,output,profile
       throw Error('Invalid registered browser policy for '+id);
     }
   }
+  const overlays=parseBrowserEvidenceProfile(profile,evidenceProfile);
   return {
     fingerprint:digest(JSON.stringify({chrome,profile})),
     readReference(runId,attemptId,browser,kind) {
       if(!/^[a-f0-9-]{36}$/.test(runId) || !/^[a-f0-9-]{36}$/.test(attemptId) ||
           browser?.evidenceId!==attemptId || browser?.receipt?.runId!==runId) throw new Error('浏览器证据未登记');
-      const name=kind==='browser-screenshot'?'frame.png':kind==='browser-receipt'?'receipt.json':undefined;
-      if(!name) throw new Error('浏览器证据类型不受支持');
+      const screenshotName=typeof kind==='string' && kind.startsWith('browser-screenshot:') ?
+        kind.slice('browser-screenshot:'.length) : undefined;
+      const named=validBrowserScreenshotName(screenshotName) && Object.hasOwn(browser.screenshots ?? {},screenshotName)
+        ? browser.screenshots[screenshotName] : undefined;
+      const name=kind==='browser-screenshot'?'frame.png':kind==='browser-receipt'?'receipt.json':
+        named?.file==='frame-'+screenshotName+'.png' ? named.file : undefined;
+      if(!name) throw new Error('浏览器证据类型不受支持或截图未登记');
       const file=join(output,runId,attemptId,name);
       if(statSync(file).size>4*1024*1024) throw new Error('浏览器证据大小超限');
       const bytes=readFileSync(file);
       const sha256=digest(bytes);
-      if(name==='frame.png' && sha256!==browser.screenshot.sha256) throw new Error('浏览器截图校验失败');
-      if(name==='receipt.json') {
+      const image=name.endsWith('.png');
+      if(image && sha256!==(named ?? browser.screenshot)?.sha256) throw new Error('浏览器截图校验失败');
+      if(!image) {
         const data=JSON.parse(bytes);
         if(data.revision!==browser.revision || data.screenshot?.sha256!==browser.screenshot.sha256 ||
-           data.receipt?.attemptId!==browser.receipt.attemptId) throw new Error('浏览器回执不匹配');
+           data.receipt?.attemptId!==browser.receipt.attemptId ||
+           (browser.receiptSha256 && (data.evidenceId!==attemptId || sha256!==browser.receiptSha256))) {
+          throw new Error('浏览器回执不匹配');
+        }
       }
-      return {name,bytes,sha256};
+      return {name,bytes,sha256,image};
     },
-    async verify(artifact,reviewAttempt,signal) {
+    async verify(artifact,reviewAttempt,signal,{expiresAt}={}) {
       if (!Object.hasOwn(profile,artifact.taskId)) throw Error('Missing registered browser policy for '+artifact.taskId);
       if (!/^[a-f0-9-]{36}$/.test(artifact.runId) || !/^[a-f0-9-]{36}$/.test(reviewAttempt)) throw Error('Invalid browser evidence identifiers');
       const policy=profile[artifact.taskId];
       const destination=join(output,artifact.runId,reviewAttempt);
-      const record=await captureStaticCommit({chromium,chrome,repo,revision:artifact.revision,paths:policy.paths,signal,
+      const record=await captureStaticCommit({chromium,chrome,repo,revision:artifact.revision,paths:policy.paths,signal,expiresAt,
         entry:policy.entry,query:policy.query,selector:policy.selector,expectedVersion:policy.expectedVersion,receipt:{
           runId:artifact.runId,designRev:artifact.designRev,planRev:artifact.planRev,taskId:artifact.taskId,attemptId:artifact.attemptId,
           revision:artifact.revision,
-        },output:destination,verifyBrowser:policy.readyGlobal ? async page=>{
-          await page.waitForFunction(name=>Object.hasOwn(window,name) && Boolean(window[name]),policy.readyGlobal,{timeout:30000});
+        },output:destination,evidenceOverlay:overlays.get(artifact.taskId),evidenceId:reviewAttempt,
+        verifyBrowser:policy.readyGlobal ? async (page,remaining)=>{
+          await page.waitForFunction(name=>Object.hasOwn(window,name) && Boolean(window[name]),policy.readyGlobal,{timeout:remaining()});
           return {readyGlobal:policy.readyGlobal};
         } : undefined});
-      return {revision:record.revision,receipt:record.receipt,browser:record.browser,entry:record.entry,selector:record.selector,
-        screenshot:record.screenshot,servedFiles:record.staticFiles.length,evidenceId:reviewAttempt,evidence:record.evidence};
+      const {staticFiles,query,blocked,...summary}=record;
+      return {...summary,servedFiles:staticFiles.length};
     },
   };
 }

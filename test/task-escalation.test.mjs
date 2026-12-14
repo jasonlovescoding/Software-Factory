@@ -11,8 +11,8 @@ async function runCase(kind,{actorLimit=6,reviewAbstains=false}={}) {
     calls.push([phase,ctx.modelProfile.id]);
     if (phase==='actor') return {report:'Result'};
     if(reviewAbstains && ctx.modelProfile.id==='deepseek') return {accepted:null,reason:'Cannot interpret available evidence',failure:{kind:'review_capability',criterion:'Fixed camera'}};
-    if(reviewAbstains || (kind==='actor_capability' && ctx.task.redoes===1 && actorLimit>=2)) return {accepted:true,reason:'Confirmed'};
-    return {accepted:false,reason:'Wrong comparison',failure:{kind,criterion:'Fixed camera'}};
+    if(reviewAbstains || (kind==='actor_capability' && ctx.task.redoes===1)) return {accepted:true,reason:'Confirmed'};
+    return {accepted:false,reason:'Wrong comparison',failure:{kind,criterion:'Fixed camera',actorRemedy:{kind:'report',instruction:'Cite the supplied view.'}}};
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
   try {
@@ -26,8 +26,8 @@ async function runCase(kind,{actorLimit=6,reviewAbstains=false}={}) {
   } finally {ctl.close();}
 }
 
-test('first concrete capability rejection raises Actor without bypassing the redo limit',async()=>{
-  const {run,calls}=await runCase('actor_capability');
+test('a released Actor slot can be reused at a higher tier after a capability rejection',async()=>{
+  const {run,calls}=await runCase('actor_capability',{actorLimit:1});
   const task=run.plans[0].tasks[0];
   assert.deepEqual(calls.filter(x=>x[0]==='actor').map(x=>x[1]),['siliconflow','sf-deepseek']);
   assert.equal(task.escalations.actor.to,'sf-deepseek');
@@ -35,12 +35,10 @@ test('first concrete capability rejection raises Actor without bypassing the red
   assert.equal(run.calls,5);
 });
 
-test('missing evidence and exhausted call budget do not raise models',async()=>{
-  for(const [kind,opts] of [['evidence_missing',{}],['actor_capability',{actorLimit:1}]]) {
-    const {run,calls}=await runCase(kind,opts);
-    assert.equal(run.plans[0].tasks[0].escalations,undefined);
-    assert.equal(calls.filter(x=>x[0]==='actor').length,opts.actorLimit ?? 2);
-  }
+test('missing evidence does not raise models',async()=>{
+  const {run,calls}=await runCase('evidence_missing');
+  assert.equal(run.plans[0].tasks[0].escalations,undefined);
+  assert.deepEqual(calls.filter(x=>x[0]==='actor').map(x=>x[1]),['siliconflow','siliconflow']);
 });
 
 test('an unclear instruction leaves the Actor retry loop for replanning',async()=>{

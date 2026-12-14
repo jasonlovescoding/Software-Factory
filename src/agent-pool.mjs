@@ -1,6 +1,7 @@
+import {executionLimits} from './execution-limits.mjs';
 import {randomUUID} from 'node:crypto';
 
-export function createAgentPool({maxRunning=3,maxRecords=128,maxWaitMs=20000}={}) {
+export function createAgentPool({maxRunning=3,maxRecords}={}) {
   const jobs=new Map();
   function get(owner,id) {
     const job=jobs.get(id);
@@ -12,9 +13,10 @@ export function createAgentPool({maxRunning=3,maxRecords=128,maxWaitMs=20000}={}
   return {
     start(owner,execute) {
       for (const [id,job] of jobs) {
-        if (job.finishedAt && Date.now()-job.finishedAt>=3600000) jobs.delete(id);
+        if (job.finishedAt && Date.now()-job.finishedAt>=executionLimits.helperRecordTtlMs) jobs.delete(id);
       }
-      if (jobs.size>=maxRecords || [...jobs.values()].filter(job=>job.status==='running').length>=maxRunning) {
+      const runningLimit=typeof maxRunning==='function' ? maxRunning() : maxRunning;
+      if (jobs.size>=(maxRecords ?? executionLimits.helperRecords) || [...jobs.values()].filter(job=>job.status==='running').length>=runningLimit) {
         throw new Error('子代理暂时已满，请先等待现有子代理完成');
       }
       const job={id:randomUUID(),owner,status:'running'};
@@ -30,21 +32,62 @@ export function createAgentPool({maxRunning=3,maxRecords=128,maxWaitMs=20000}={}
       return snapshot(job);
     },
     status(owner,id) {return snapshot(get(owner,id));},
-    async wait(owner,id,timeoutMs=maxWaitMs) {
-      const job=get(owner,id);
-      if(job.status==='running') {
-        let timer;
-        try {await Promise.race([job.done,new Promise(resolve=>{timer=setTimeout(resolve,timeoutMs);})]);}
-        finally {clearTimeout(timer);}
-      }
-      return snapshot(job);
-    },
     async result(owner,id) {
       const job=get(owner,id);
       await job.done;
       jobs.delete(id);
       if (job.status==='failed') throw job.failure;
       return job.result;
+    },
+  };
+}
+
+export function createRoleSlots() {
+  const scopes=new Map();
+  const scopeFor=key=>{
+    if(!scopes.has(key)) scopes.set(key,{used:0,waiting:[]});
+    return scopes.get(key);
+  };
+  function pump(key,scope) {
+    while(scope.waiting.length && scope.used<scope.waiting[0].limit()) {
+      const waiter=scope.waiting.shift();
+      waiter.signal?.removeEventListener('abort',waiter.abort);
+      waiter.resolve(reserve(key,scope));
+    }
+    if(!scope.used && !scope.waiting.length) scopes.delete(key);
+  }
+  function reserve(key,scope) {
+    scope.used++;
+    let active=true;
+    return ()=>{
+      if(!active) return;
+      active=false;
+      scope.used--;
+      pump(key,scope);
+    };
+  }
+  return {
+    tryAcquire(key,limit) {
+      const scope=scopeFor(key);
+      if(scope.used>=limit || scope.waiting.length) return null;
+      return reserve(key,scope);
+    },
+    acquire(key,limit,signal) {
+      signal?.throwIfAborted();
+      const scope=scopeFor(key);
+      return new Promise((resolve,reject)=>{
+        const waiter={limit,resolve,signal,abort:()=>{
+          scope.waiting.splice(scope.waiting.indexOf(waiter),1);
+          reject(signal.reason);
+          pump(key,scope);
+        }};
+        scope.waiting.push(waiter);
+        signal?.addEventListener('abort',waiter.abort,{once:true});
+        pump(key,scope);
+      });
+    },
+    refresh() {
+      for(const [key,scope] of scopes) pump(key,scope);
     },
   };
 }

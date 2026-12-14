@@ -31,9 +31,9 @@
   </form>
 </dialog>
 <dialog id="connections">
-  <h2>模型与调度</h2>
+  <div class="settings-heading"><h2>模型与调度</h2><div class="settings-actions"><button id="saveDispatch" class="primary" type="submit" form="dispatchForm">保存</button><button type="button" data-close="connections">关闭</button></div></div>
   <div class="switcher" id="settingsTabs"><button type="button" aria-pressed="true" data-pane="routing">全局调度</button><button type="button" aria-pressed="false" data-pane="services">模型梯度与连接</button></div>
-  <form id="dispatchForm"><h3>全局模型路由</h3><div id="dispatchFields"></div><div id="executionSettings"></div><p id="dispatchMessage" class="message" role="status"></p><button class="primary">保存调度设置</button></form>
+  <form id="dispatchForm"><h3>全局模型路由</h3><div id="dispatchFields"></div><div id="executionSettings"></div><p id="dispatchMessage" class="message" role="status"></p></form>
   <section id="servicesPane" hidden>
     <div class="ladder-heading"><div><h3>模型梯度</h3><p>从高到低排列。保存时，全局默认模型和最高允许档位按原档位编号对应到新梯度。</p></div><div class="ticket-moves"><button type="button" id="addLadderTicket" aria-expanded="false" aria-controls="ladderPool">新增模型</button><button type="button" id="probeAll">检查连接</button><button type="button" id="discardLadder" disabled>撤销修改</button><button type="button" class="primary" id="saveLadder" disabled>保存梯度</button></div></div>
     <div id="ladderPool" hidden></div>
@@ -41,7 +41,6 @@
     <p id="ladderStatus" class="message" role="status"></p>
     <h3>连接配置</h3><div id="providers"></div>
   </section>
-  <div class="actions"><button data-close="connections">关闭</button></div>
 </dialog>
 <dialog id="detail"><div class="dialog-close"><button data-close="detail">关闭</button></div><div id="taskDetail"></div></dialog>
 </body>

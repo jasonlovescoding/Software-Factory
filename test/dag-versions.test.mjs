@@ -49,7 +49,7 @@ test('a scoped replan preserves unaffected work and raises replacements without 
   } finally {ctl.close();}
 });
 
-test('Actor token protection aggregates helpers, skips additional exploration and gets one handoff',async()=>{
+test('Actor token protection does not create a new handoff budget after exhaustion',async()=>{
   const observed=[];
   const runner=Object.assign(async(phase,ctx)=>{
     if(phase==='planner') return {plan:'# p',tasks:[task('node')]};
@@ -62,28 +62,26 @@ test('Actor token protection aggregates helpers, skips additional exploration an
       observed.push(ctx.helperInstruction);
       return {report:'evidence',usage:{total_tokens:85}};
     }
-    if(ctx.finalizeOnly){
-      observed.push('handoff');
-      assert.equal(ctx.maxOutputTokens,800);
-      return {report:'partial but valid',usage:{total_tokens:10}};
-    }
+    if(ctx.delegatedEvidence!==undefined) throw new Error('A handoff must not exceed the original budget');
     const make=instruction=>({ticket:'deepseek',reason:'Independent evidence',instruction});
     return {delegates:[make('first'),make('second')],usage:{total_tokens:20}};
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
   try{
-    ctl.configureDispatch({roles:{actor:{protection:{tokens:100}}},maxCalls:20,taskCalls:10});
+    ctl.configureDispatch({roles:{actor:{protection:{tokens:100}}},maxCalls:20,taskCalls:10,plannerRevisions:0});
     const run=ctl.submit({title:'Tokens',design:'Token cap',mode:'live'},providers);
     await ctl.drain();
     const done=ctl.get(run.id);
-    assert.equal(done.state,'audit',done.notice);
-    assert.deepEqual(observed,['first','handoff']);
-    assert.equal(summarizeUsage([done]).total.total,115);
+    assert.equal(done.state,'waiting',done.notice);
+    assert.equal(done.interventions.length,1);
+    assert.deepEqual(observed,['first']);
+    assert.equal(summarizeUsage([done]).total.total,105);
+    assert.equal(done.plans[0].tasks[0].attempts[0].diagnostic.code,'execution-protection-tokens');
   } finally {ctl.close();}
 });
 
 test('one-time Designer amendment uses Codex to publish a new plan in the same epoch',async()=>{
-  const thread='01a26943-ec4c-76d2-9843-464a162881b0';
+  const thread='00000000-0000-7000-8000-000000000101';
   const runner=Object.assign(async(phase,ctx,provider)=>{
     if(phase==='planner'){
       assert.equal(provider,'codex');
@@ -115,17 +113,17 @@ test('a parent continuation counts as a request but does not consume a new agent
     if(phase==='planner') return {plan:'# p',tasks:[task('node')]};
     if(phase==='critic') return {accepted:true,reason:'verified'};
     if(ctx.helperInstruction) return {report:'helper'};
-    if(ctx.delegatedEvidence) return {report:'result'};
-    return {delegates:[{ticket:'deepseek',reason:'check',instruction:'Check evidence'}]};
+    if(ctx.delegatedEvidence) {assert.equal(ctx.delegatedEvidence.length,2);return {report:'result'};}
+    return {delegates:[{ticket:'deepseek',reason:'check',instruction:'Check evidence'},{ticket:'deepseek',reason:'verify',instruction:'Check source'}]};
   },{available:()=>true});
   const ctl=openController(':memory:',runner);
   try {
-    ctl.configureDispatch({maxCalls:4,taskCalls:3});
+    ctl.configureDispatch({maxCalls:4,taskCalls:3,roles:{actor:{maxCalls:1}}});
     const run=ctl.submit({title:'Agents',design:'Test counting',mode:'live'},providers);
     await ctl.drain();
     const completed=ctl.get(run.id);
     assert.equal(completed.state,'audit',completed.notice);
-    assert.equal(completed.calls,5);
-    assert.equal(completed.plans[0].tasks[0].attempts[0].delegation.helpers.length,1);
+    assert.equal(completed.calls,6);
+    assert.equal(completed.plans[0].tasks[0].attempts[0].delegation.helpers.length,2);
   } finally {ctl.close();}
 });

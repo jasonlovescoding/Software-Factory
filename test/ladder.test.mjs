@@ -148,7 +148,13 @@ test('GLM low uses the shared ladder while the original ticket keeps provider de
   const runners=createRunners({glmFlash:{},fetcher:async(url,options)=>{
     assert.equal(url,'https://api.siliconflow.cn/v1/chat/completions');
     requests.push(JSON.parse(options.body));
-    return Response.json({choices:[{message:{content:JSON.stringify({report:'test'})}}]});
+    const content=JSON.stringify({report:'test'});
+    if(requests.at(-1).stream) {
+      const frame={choices:[{index:0,delta:{content},finish_reason:'stop'}]};
+      return new Response('data: '+JSON.stringify(frame)+'\n\ndata: [DONE]\n\n',
+        {headers:{'content-type':'text/event-stream'}});
+    }
+    return Response.json({choices:[{message:{content}}]});
   }});
   const ctl=openController(':memory:',runners.run);
   try {
@@ -163,6 +169,8 @@ test('GLM low uses the shared ladder while the original ticket keeps provider de
     await runners.run('actor',{helperInstruction:'Fixture',modelProfile:low},'siliconflow');
     await runners.run('actor',{helperInstruction:'Fixture',modelProfile:modelTickets.find(ticket=>ticket.id==='siliconflow')},'siliconflow');
     assert.equal(requests[0].reasoning_effort,'low');
+    assert.equal(requests[0].stream,true);
+    assert.equal(requests[1].stream,false);
     assert.equal(requests[0].enable_thinking,true);
     assert.equal(requests[1].reasoning_effort,undefined);
   } finally {ctl.close();}
@@ -266,12 +274,10 @@ test('Actor at its round cap hands its report to Critic through normal review',a
   } finally {ctl.close();}
 });
 
-test('Critic protection preserves Actor evidence and informs Planner without a redo',async()=>{
+test('Critic protection preserves Actor evidence and pauses for Designer without a redo',async()=>{
   const runner=Object.assign(async(phase,context)=>{
     if (phase==='planner' && context.failures?.length) {
-      assert.match(context.failures[0].postMortem,/Critic 未完成独立评审/);
-      assert.match(context.failures[0].postMortem,/Saved evidence/);
-      return {needsDesign:'Decide review scope'};
+      assert.fail('Critic execution protection must not redispatch Planner');
     }
     if (phase==='planner') return {plan:'# Plan',tasks:[{id:'first',title:'First',instruction:'Collect',criteria:'Evidence'}]};
     if (phase==='actor') return {report:'Saved evidence'};
@@ -283,8 +289,10 @@ test('Critic protection preserves Actor evidence and informs Planner without a r
     const run=ctl.submit({title:'Review guard',design:'Test replan',mode:'live'},[]);
     await ctl.drain();
     const result=ctl.get(run.id);
-    assert.equal(result.state,'needs_design');
+    assert.equal(result.state,'waiting');
     assert.equal(result.plans[0].tasks[0].redoes,0);
+    assert.equal(result.plans[0].tasks[0].report,'Saved evidence');
+    assert.equal(result.interventions[0].role,'critic');
   } finally {ctl.close();}
 });
 
@@ -299,7 +307,7 @@ test('Planner wall limit is a precise Designer escalation',async()=>{
     const run=ctl.submit({title:'Wall guard',design:'Wait',mode:'live'},[]);
     await ctl.drain();
     const result=ctl.get(run.id);
-    assert.equal(result.state,'needs_design');
+    assert.equal(result.state,'waiting');
     assert.equal(result.plannerAttempts[0].diagnostic.code,'execution-protection-time');
   } finally {clearInterval(keepAlive);ctl.close();}
 });
@@ -310,12 +318,12 @@ test('accepts a node redo limit above three for both live and fixed runs',()=>{
     assert.equal(ctl.configureDispatch({maxRedoes:6}).maxRedoes,6);
     assert.equal(ctl.submit({title:'Live',design:'Check redo settings',mode:'live'},[]).maxRedoes,6);
     assert.equal(ctl.submit({title:'Fixed',design:'Check redo settings',mode:'fixed',maxRedoes:6}).maxRedoes,6);
-    assert.throws(()=>ctl.configureDispatch({maxRedoes:-1}),/预算/);
+    assert.throws(()=>ctl.configureDispatch({maxRedoes:-1}),/不小于/);
   } finally {ctl.close();}
 });
 
 test('Designer names are resolved by stable session ID and refresh across design revisions',()=>{
-  const id='01a26943-ec4c-76d2-9843-464a162881b0';
+  const id='00000000-0000-7000-8000-000000000101';
   const other='11a26943-ec4c-76d2-9843-464a162881b0';
   const titles=new Map([[id,'First title'],[other,'Other thread']]);
   const ctl=openController(':memory:',()=>{}, {designerTitles:titles});

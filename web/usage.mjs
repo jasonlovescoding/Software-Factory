@@ -1,13 +1,14 @@
 export const usdCnyReference={date:'2026-12-11',rate:7.2284/1.082,source:'https://www.ecb.europa.eu/stats/exchange/eurofxref/shared/pdf/2026/12/20261211.pdf'};
 
 export const pricingSources={
+  codex:'https://developers.openai.com/api/docs/pricing#latest-models',
   deepseek:'https://api-docs.deepseek.com/quick_start/pricing/',
   siliconflow:'https://www.siliconflow.cn/pricing',
 };
 
 // Rows are input, output, and cached input per million tokens.
 export const bundledPricing={
-  codex:{'gpt-6.2-sol':[[2,10,.1]],'gpt-6.2-astra':[[8,40,.4]]},
+  codex:{'gpt-6.2-sol':[[2,10,.1]],'gpt-6.2-astra':[[8,40,.4]],'gpt-6.3-astra':[[8,40,.4]]},
   deepseek:{'deepseek-flash':[[.15,.6,.003],[.3,1.2,.006]]},
   siliconflow:{
     'zai-org/GLM-5.3-Flash':[[.8,2.8,.23]],

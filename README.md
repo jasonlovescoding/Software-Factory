@@ -1,5 +1,13 @@
 # Software Factory
 
+[控制原语、授权与中断恢复](CONTROL.md) · [Designer 操作约定](skills/designer-duty/authority.md)
+
+## 首次绑定
+
+在独立实例设置 FACTORY_DESIGNER_OWNER 为本机已登记的会话 ID，FACTORY_PUBLIC_URL 为本机工作台根地址，FACTORY_DESIGNER_CHAT_DUTY 指向包含 designerThreadId、source、enabledAt、receiptDirectory 和 bindFirstDesign 为 true 的本机 JSON。空库等待首份设计，首份设计前的消息不能授权代班。FACTORY_ENABLE_CODEX=1 可显式启用已登录的 CLI。桌面唤醒还需配置消息连接。
+
+用 `node scripts/submit-design.mjs --port PORT --designer THREAD_ID --doc FILE --delivery candidate` 预览。主创批准设计后加 `--submit`，核对本机确认窗口。首次提交无需旧运行 ID。
+
 ## 换机启动
 
 需要 Git 和 Node.js 24。无需安装 npm 依赖。提交 Feature 前先配置模型连接。
@@ -12,6 +20,14 @@
 用浏览器打开 [本机操作台](http://127.0.0.1:4191/)。在 Codex 中把这个检出目录选为项目根目录，从 [AGENTS.md](AGENTS.md) 开始接手。
 
 默认以 SQLite 持久化到 `.local/state.sqlite`。每个项目可通过 `FACTORY_DB` 指定独立数据库，通过 `FACTORY_PORT` 指定端口。同一数据库由一个 Controller 进程使用。新检出会以空状态启动。需要带走旧运行时，先停止服务，再单独备份本机 `.local/` 中的数据库及所需项目产物。CLI 登录和 API key 分别在新机器配置。
+
+## 项目工作台
+
+主 Controller 的同一地址既显示自己的运行，也可登记本项目的独立工厂。操作员先启动子 Controller，给它独立的数据库、候选 worktree、执行 profile 和同仓库的合入工作区。子 Controller 设置 `FACTORY_INSTANCE`、`FACTORY_DESIGNER_OWNER`（绑定会话 UUID），并可设置 `FACTORY_PUBLIC_URL=http://127.0.0.1:4234/factory/<UUID>/`，让通知指向项目工作台。
+
+在主 Controller 的 `FACTORY_PROJECT_FACTORIES` 指定本机 JSON 清单。每行包括 `designerThreadId`、`label`、`port`、`instance`、`database`、`candidate`、`merge`。后三项填写已建好的本机绝对路径。各行及主 Controller 的数据库和工作区路径必须不同。子 Controller 仍使用自己的模型连接和执行策略。
+
+Designer 会话通过 `POST /api/project-factories` 提交 `{"designerThreadId":"<UUID>"}`。只有预先列入清单且运行身份和执行路径匹配的实例可登记。回执的 `path` 是工作台下的独立入口。首次设计、后续裁决及代班都调用该入口的 API。已有城市运行可继续用根路径。
 
 ## Windows 独立启动
 
@@ -37,7 +53,7 @@
 }
 ```
 
-启动 Windows 服务时传入 `-CandidateWorkspace <worktree>` 与 `-CandidateProfile <profile.json>`。直接启动 Node 时对应设置 `FACTORY_CANDIDATE_WORKSPACE` 与 `FACTORY_CANDIDATE_PROFILE`。每个自动执行实例独占一个 worktree 和数据库。profile 放在 worktree 之外。状态接口显示 `automaticCandidate: true` 时，提交「代码候选与复验证据」将启用自动执行。
+启动 Windows 服务时传入 `-CandidateWorkspace <worktree>` 与 `-CandidateProfile <profile.json>`。直接启动 Node 时对应设置 `FACTORY_CANDIDATE_WORKSPACE` 与 `FACTORY_CANDIDATE_PROFILE`。每个自动执行实例独占一个 worktree 和数据库。profile 放在 worktree 之外。项目可在该文件的 build 对象设置 timeoutSeconds，覆盖从准备文件到打包结束的总秒数。若同时设置角色时间限制，共用较早的截止时间。状态接口显示 `automaticCandidate: true` 时，提交「代码候选与复验证据」将启用自动执行。
 
 已派发的 Actor 接收允许修改的文本，并按原文件名提交完整替换。Controller 检查路径、文件模式和大小，只运行 profile 登记的内置检查。支持 `module-syntax`、`json` 以及带 `value` 的 `contains`。语法检查解析代码。执行器不执行候选代码、模型生成的命令或外部测试。当前限小型已跟踪文本替换。新增或删除文件及代码运行测试需要另外授权的隔离运行器。无法在给定范围交付时，Planner 退回设计。
 
@@ -46,6 +62,16 @@ Controller 为通过内置检查的实际变更创建 Git 提交，把提交、�
 仅配置工作区的旧实例保留原有手动候选兼容入口。
 
 ### 受控 DAG 与本地合入
+
+每个工厂的 Controller 进程运行自己的 DAG 调度服务。任务状态和交付回执先写入 SQLite，再唤醒调度和工作台。释放并发名额、共享合入队列换到新队首也会唤醒调度。进程启动时重扫持久化记录，运行中每五分钟补查一次。工作台收到推送后重新读取已保存的状态。
+
+HTTP 模型常规派工沿用服务商的输出默认值。角色的 Token 或费用保护、明确的模型配置和单次恢复授权可以限制该请求的输出。设置角色时限时由 Controller 统一计时，未设置时保留执行器的请求超时。同一角色的主代理和子代理共用已配置的并发名额，候选工作区仍按既有规则串行写入。
+
+同一次角色执行的首轮调用、子代理、回合续答和随派工进行的验证共用一个截止时间。没设角色时间时，沿用首个模型执行器的现有等待设置。候选验证若超时，已取得的 Actor 编辑会留待重建。收尾使用实际剩余 Token 和费用额度。预算不足时登记保护诊断，已保留的原交付仍可查看。
+
+候选文件继续按实例白名单与任务作用域登记。通过 `FACTORY_CANDIDATE_TASK_FILES` 可以按任务填写文件列表，旧格式如 `{"fix-layout":["src/layout.mjs"]}`。确实需要控制局部编辑大小时，改用 `{"fix-layout":{"files":["src/layout.mjs"],"anchorBytes":4096}}`，额度合计旧片段和替换片段。未设置时不施加这项额度。过去已登记的 profile `editBytes` 仍约束对应实例的源码读取和替换。
+
+模型输入、子代理批次、复核交付、DAG 结构与候选执行的工厂上限见 `config/execution-limits.json`。实例可以通过 `FACTORY_EXECUTION_LIMITS` 指向一份本地 JSON，只填写需要覆盖的字段。「执行保护 → 高级设置」的覆盖保存在该实例数据库旁，优先级高于实例文件。保存后作用于后续操作，已派发的角色执行沿用派工时的值。清空字段并保存会恢复继承。工作台显示当前生效值及来源。本机 `GET /api/runtime` 返回实际加载的 `executionLimits`。角色时间、Token、费用等运行预算仍在「执行保护」中配置。
 
 为隔离实例同时配置 `FACTORY_CANDIDATE_WORKSPACE`、`FACTORY_CANDIDATE_PROFILE` 和 `FACTORY_MAIN_WORKSPACE`。候选工作区检出专用 Feature 分支，目标工作区检出同仓库的主分支。使用独立 `FACTORY_DB` 和 `FACTORY_PORT`。关闭该实例前保留数据库旁的 `feature-artifacts`，以便重试和查阅归档。
 
@@ -127,3 +153,43 @@ Windows 上可用 `FACTORY_BUILD_CODEX_EXECUTABLE` 指定当前 Codex CLI 的绝
 - 实呼模式沿用全局 Planner、Actor、Critic 配置，并在派工前检查调用次数。只有提交实呼设计或恢复实呼任务才消耗模型用量。云端适配器收到设计、工单和相关证据文本。设置页的登录检查不发推理请求。
 
 报告执行器与小型代码候选执行器各自运行。外部 CI 和部署由独立执行器接入。模型调用量记录见各次尝试。订阅窗口余额目前通过 Codex 的 Usage 页面查看。
+
+### Designer 接续接口
+
+对于暂停中的已登记代码候选，Designer 代班可通过 `designer-duty/browser-replay` 提交运行 ID、代班凭据、requestId、expectedPlanRev、taskId、actorAttemptId 和 candidateRevision。Controller 只复验精确提交并保存浏览器回执，不发出模型请求，也不改变当前任务的验收状态。回执提供 evidenceId，同一工作台下通过 `api/browser-replay/<runId>/<evidenceId>/receipt` 查看记录。
+
+
+对已绑定的 Designer 工厂，可配置 `FACTORY_DESIGNER_CHAT_DUTY`，指向登记运行、Designer UUID、Codex Desktop 会话记录和本机回执目录。独立消息「代班 N 小时」产生一份申请。程序注入的消息也可能带用户来源标记，因此主创还需在工作台核对并通过本机确认窗口批准。确认前没有代班权。心跳由 Controller 管理时无需再建定时任务。见 [Designer 权限说明](skills/designer-duty/authority.md)。
+
+
+已绑定的本机 Designer 可从 `GET /api/designer-capabilities` 查看接口，再从 `GET /api/runs` 读取它的当前运行和 `plans.at(-1).rev`。请求填写自己的会话 ID 和刚读取的内部计划版本。自动唤醒通知也附带能力入口。Designer 可用 `GET /api/designer-inbox?threadId=THREAD_ID` 做低频兜底轮询。配置本机 Designer 消息桥接后，待处理事项会默认通知绑定会话。收到通知不会授予终验或合入权限。
+
+配置可用的本机 Designer 消息桥接后，代班启动回执包含 managedHeartbeat。此时工厂负责每五分钟唤醒，工作台显示截止时间。到期或终验通过后停止安排回看，并发送独立的结班通知。结班通知使用相同的 key 重试，桥接需按 key 去重并返回 threadId 和 turnId。报告内容由持有代班凭据的 Designer 从状态接口读取、核对并交付。未配置桥接时，技能仍可使用原来的桌面定时任务。
+
+Actor 输出因模型上限截断时，Designer 可使用代班 `modification` 提交针对当前任务的短输出指令。若已登记的临时提档导致重试仍截断，可附 `retryAtDefault: true` 及当前完整 `candidateRevision`，在当前任务的下一次模型请求使用已配置的 Actor 默认档位。请求须绑定当前计划和刚失败的尝试。提档历史与全局调度继续保留。
+
+首次提交设计，`-` 表示还没有运行，内部计划版本传 `0`：
+
+```sh
+node scripts/submit-designer-amendment.mjs design http://127.0.0.1:4234 - THREAD_ID 0 design.md report
+```
+
+对已有运行执行 `replan`，传入补充说明文件，在同一 epoch 产生新计划。执行 `design`，传入新版设计文件，以现有运行作为上一 epoch。两个入口都会检查会话绑定和当前版本。
+
+### 由工厂持有的 Designer 会话
+
+要让 Controller 通过本机 Codex App Server 主动发送阻塞事项，设置以下三个启动参数。
+
+- `FACTORY_DESIGNER_OWNER` 指定由该工厂持有写入权的 Designer 会话 UUID。
+- `FACTORY_DESIGNER_APP_SERVER_CWD` 指定 Designer 的工作目录。
+- `FACTORY_DESIGNER_APP_SERVER_MODEL` 指定已授权的 Codex 模型。通知使用 low 推理强度。
+
+通道使用已登录的本机 Codex CLI，在只读沙箱中启动单轮通知。Controller 收到已完成的轮次 ID 后登记交接，并在进程恢复后按原事项核对已落盘回执。已由桌面持有写入权的会话需要桌面宿主提供消息入口。此配置与 `FACTORY_DESIGNER_BRIDGE` 互斥。Designer 执行 Controller 操作所需权限由会话宿主配置。
+
+### 隔离验证 Designer 写权限
+
+通过 `node src/server.mjs` 启动的实例默认启用写入保护。工作台首次保存调度、保存梯度或提交任务反馈时，本机主创可授权当前页面。该工厂的实时连接保持期间，上述三类操作共用授权，包括提高执行保护额度。刷新、关闭或断线后需要重新确认。服务连接、高级设置、代班、终验和合入仍要独立确认。绑定会话可按原始消息登记单次反馈，代班写入需有效凭据。未经批准的通知只能提交分析。请用 `GET /api/designer-capabilities` 核实当前版本和授权模式。桌面确认依赖 Windows 交互式桌面，窗口不可用时请求不会生效。测试中嵌入的 `serveFactory` 可显式注入确认函数。
+
+### Windows 单工作台
+
+工作台可以通过私有命名管道连接独立的 Designer 工厂。子实例设置 FACTORY_PIPE、FACTORY_PIPE_TOKEN_FILE 和 FACTORY_PUBLIC_URL。工作台登记项用 pipe 与 pipeTokenFile 代替 port。令牌文件是本机生成的 64 位十六进制随机值。每个实例继续使用独立 SQLite、候选 worktree 和合入工作区。公网或浏览器只访问工作台，子实例无需额外监听 TCP。

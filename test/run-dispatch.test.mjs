@@ -63,38 +63,37 @@ test('apply preserves the in-flight model, then uses the new Actor for queued ta
   } finally {release();ctl.close();}
 });
 
-test('lower caps count earlier attempts; lifting a cap resumes without replacing accepted reports',async()=>{
-  const runner=Object.assign(async(phase)=>{
-    if(phase==='planner') return {plan:'# Plan',tasks:[description('a'),description('b',['a'])]};
-    if(phase==='actor') return {report:'valid report'};
-    return {accepted:true,reason:'Evidence check'};
+test('a full Actor role queues independent work and releases slots while preserving attempt history',async()=>{
+  let entered,release;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const hold=new Promise(resolve=>{release=resolve;});
+  const runner=Object.assign(async(phase,context)=>{
+    if(phase==='planner') return {plan:'# Plan',tasks:[description('a'),description('b')]};
+    if(phase==='critic') return {accepted:true,reason:'Evidence check'};
+    if(context.task.id==='a') {entered();await hold;}
+    return {report:'valid report'};
   },{available:()=>true});
-  const ctl=openController(':memory:',runner,{concurrency:1});
+  const ctl=openController(':memory:',runner,{concurrency:3});
   try {
+    ctl.configureDispatch({roles:{actor:{...actor('siliconflow'),maxCalls:1}}});
     const run=ctl.submit(design,providers);
     await ctl.tick();
-    await ctl.tick();
-    await ctl.tick();
-    assert.equal(ctl.get(run.id).plans[0].tasks[0].state,'accepted');
-    ctl.configureDispatch({roles:{actor:{...actor('siliconflow'),maxCalls:1}}});
-    apply(ctl,run.id);
-    await ctl.tick();
-    const held=ctl.get(run.id);
-    assert.equal(held.calls,3);
-    assert.equal(held.state,'needs_design');
-    assert.match(held.notice,/actor.*智能体上限/);
-    assert.equal(held.plans[0].tasks[1].attempts.length,0);
+    const active=ctl.tick();
+    await started;
+    assert.equal(await ctl.tick(),0);
+    const queued=ctl.get(run.id);
+    assert.equal(queued.state,'executing');
+    assert.deepEqual(queued.plans[0].tasks.map(task=>task.state),['acting','ready']);
+    assert.equal(queued.plans[0].tasks[1].attempts.length,0);
 
-    ctl.configureDispatch({roles:{actor:{...actor('siliconflow'),maxCalls:2}}});
-    const resumed=apply(ctl,run.id);
-    assert.equal(resumed.state,'executing');
-    assert.equal(resumed.plans[0].tasks[0].report,'valid report');
-    assert.equal(resumed.dispatchRev,3);
+    release();
+    await active;
     await ctl.drain();
     const done=ctl.get(run.id);
     assert.equal(done.state,'audit');
     assert.equal(done.calls,5);
-    assert.equal(done.designRev,1);
-    assert.equal(done.plans[0].rev,1);
-  } finally {ctl.close();}
+    assert.equal(done.policy.roles.actor.maxCalls,1);
+    assert.equal(done.plans[0].tasks[0].report,'valid report');
+    assert.equal(done.plans[0].tasks[1].report,'valid report');
+  } finally {release();ctl.close();}
 });

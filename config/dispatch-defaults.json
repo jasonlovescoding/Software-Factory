@@ -1,8 +1,54 @@
 {
-  "id": "low-codex-2026-12-12",
+  "id": "astra63-sol-low-2026-12-13",
+  "ladder": [
+    "codex-api-7330bfd1dc0cb895d2c0",
+    "codex-api-abce272d1fb11d7005e4",
+    "sol-low",
+    "deepseek-max",
+    "deepseek-high",
+    "deepseek-low",
+    "siliconflow-low"
+  ],
   "roles": {
-    "planner": {"ticket":"sol-low","ceiling":"sol-medium","maxCalls":6},
-    "actor": {"ticket":"siliconflow","ceiling":"sol-low","maxCalls":19},
-    "critic": {"ticket":"deepseek","ceiling":"sol-low","maxCalls":15}
+    "planner": {
+      "ticket": "sol-low",
+      "ceiling": "codex-api-7330bfd1dc0cb895d2c0",
+      "maxCalls": 30,
+      "protection": {
+        "seconds": 1800,
+        "rounds": 300,
+        "tokens": 30000000,
+        "costMicros": 9000000
+      }
+    },
+    "actor": {
+      "ticket": "siliconflow-low",
+      "ceiling": "sol-low",
+      "maxCalls": 20,
+      "protection": {
+        "seconds": 1200,
+        "rounds": 200,
+        "tokens": 20000000,
+        "costMicros": 6000000
+      }
+    },
+    "critic": {
+      "ticket": "deepseek-low",
+      "ceiling": "sol-low",
+      "maxCalls": 10,
+      "protection": {
+        "seconds": 600,
+        "rounds": 100,
+        "tokens": 10000000,
+        "costMicros": 3000000
+      }
+    }
+  },
+  "dispatch": {
+    "maxCalls": 10,
+    "taskCalls": 4,
+    "taskTokenBudget": 0,
+    "maxRedoes": 6,
+    "plannerRevisions": 9
   }
 }
