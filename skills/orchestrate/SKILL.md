@@ -32,3 +32,7 @@ Use a relevant screenshot, diagram or side-by-side comparison when it clarifies 
 Use a fenced `factory-figure` JSON block for useful illustrations, e.g. `{"kind":"flow","title":"Handoff","items":["Source","Result"]}` or measured data `{"kind":"bars","title":"Elapsed (s)","items":[["Before",2],["After",1]]}`. Keep registered screenshots distinct from illustrations. Declare visualCriteria on visually judged tasks. Specify viewpoints, comparison conditions and failure signs. Preserve these on replacements.
 
 Preserve each `[visual:...]` success criterion via covers on a candidate task with the required registered views, including replacements. Keep report-only prerequisites separate. Never substitute a diagram for a capture.
+
+## 自主执行时的分工
+
+只为真实输入、写入冲突或强制先后关系添加依赖。保留每项成功标准和不可变条件。能基于同一冻结版本独立制作的成果允许并行，汇合后重验上游能力。

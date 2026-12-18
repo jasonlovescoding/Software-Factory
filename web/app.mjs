@@ -145,6 +145,7 @@ async function refresh(force = false) {
     factoryPrefix ? fetch('/api/runtime').then(response=>response.json()).catch(()=>null) : runtimeRequest]);
   const directory=await hostedDirectory(rootRuntime?.hostedSessions===true);
   runtime=instance;
+  if ($('autonomy')) $('autonomy').hidden=Boolean(factoryPrefix) || !runtime.autonomy;
   connectRunEvents();
   refreshPricing();
   if (request !== requestVersion) return;

@@ -1,5 +1,9 @@
 # Software Factory
 
+**[自主执行实验版 · 设计](docs/autonomy.md)** · [搭建与操作](docs/autonomy-operations.md) · [浏览器取证](docs/autonomy-browser.md) · [复验与交接](NEXT.md)
+
+用独立的 Codex 会话并行开发，按冻结提交独立评审，再对整合版本重跑检查。单独初始化和派工。现有服务不会自动迁移，配置 `FACTORY_AUTONOMY_DIR` 可在本机工作台打开该次运行的只读报告。
+
 本机运行的多角色软件交付工作台。用版本文档定义目标，用任务依赖安排执行，用独立评审和证据决定是否放行。
 
 **[从设计手册开始](design.md)** · [状态与恢复](docs/states.md) · [角色与会话](docs/roles.md) · [交付案例](docs/scenarios.md)

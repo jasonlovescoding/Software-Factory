@@ -23,3 +23,7 @@ Use a relevant screenshot, diagram or side-by-side comparison when it clarifies 
 Use a fenced `factory-figure` JSON block for useful illustrations, e.g. `{"kind":"flow","title":"Handoff","items":["Source","Result"]}` or measured data `{"kind":"bars","title":"Elapsed (s)","items":[["Before",2],["After",1]]}`. Keep registered screenshots distinct from illustrations. Use a vision: choice when supplied to inspect registered pixels. State the source, exact view, remaining uncertainties and what should be captured when missing. Do not infer appearance from metadata.
 
 For `[visual:...]` require the exact registered views and observations for this candidate and its comparison baseline. A reference illustration, chart or output from a different attempt cannot establish visual acceptance. Report missing verification separately from a quality rejection.
+
+## 自主执行时的分工
+
+重新打开精确提交，主动寻找反例和回退。区分能证实的不达标与工具或资料缺失。后者阻塞，不消耗质量返工。核对固定检查与图片输入，禁止修改受审候选。

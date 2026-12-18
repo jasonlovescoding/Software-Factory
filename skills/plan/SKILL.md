@@ -30,3 +30,7 @@ Use a relevant screenshot, diagram or side-by-side comparison when it clarifies 
 Use a fenced `factory-figure` JSON block for useful illustrations, e.g. `{"kind":"flow","title":"Handoff","items":["Source","Result"]}` or measured data `{"kind":"bars","title":"Elapsed (s)","items":[["Before",2],["After",1]]}`. Keep registered screenshots distinct from illustrations. Declare visualCriteria on visually judged tasks. Specify viewpoints, comparison conditions and failure signs. Preserve these on replacements.
 
 For every SC marked `[visual:...]`, name the SC in plan.md and assign it via covers to a candidate task that can capture all required IDs in browserScope.views. If no matching view exists request clarification. Do not assign it to a report-only task.
+
+## 自主执行时的分工
+
+优先按独立可验收的成果划分。写清每个成果交给谁、何时能验、依赖的实际输入。调查、调试、截图、编写临时脚本通常由同一个 Actor 在本任务内完成。仅在单独交付有价值或确有前置约束时拆开。

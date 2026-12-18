@@ -1,0 +1,34 @@
+*{box-sizing:border-box}
+body{margin:0;color:#151519;background:#fff;font:16px/1.65 "Helvetica Neue",Helvetica,Arial,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main{width:min(1120px,92%);margin:auto;padding:32px 0}
+nav,.stats,.links{display:flex;flex-wrap:wrap}
+nav{justify-content:space-between;border-top:5px solid #002fa7;padding:12px 0;color:#002fa7;font-weight:700}
+h1{font-size:clamp(38px,5vw,64px);line-height:1.15;letter-spacing:-.04em;margin:35px 0 18px}
+h2{font-size:24px;line-height:1.4;margin:42px 0 16px}
+h2 small{display:inline;margin-left:14px;font-weight:400}
+small,footer,figcaption{display:block;font-size:13px;color:#51515b}
+a{color:#002fa7;text-decoration:none}
+a:hover,summary:hover{text-decoration:underline}
+.stats{margin:32px 0 20px;gap:18px}
+.stats>div{flex:1;min-width:120px;border-top:1px solid;padding-top:10px;font-size:clamp(26px,3vw,40px);font-weight:600;letter-spacing:-.03em}
+.stats small{letter-spacing:0;font-weight:400}
+.links{border-block:1px solid #ccc}
+.links a{padding:12px 0;min-width:134px;flex:1}
+figure{margin:12px 0}
+img{display:block;width:100%;border:1px solid #ddd}
+.row{display:grid;grid-template-columns:26% 1fr 15% 14%;gap:6px;align-items:center;border-top:1px solid #ddd;padding:12px 0;color:inherit;font-size:15px}
+.row span:nth-last-child(-n+2){text-align:right}
+.head{font-size:13px;font-weight:600}
+.bar{position:relative;background:#f7f7f8;height:18px}
+.bar i{position:absolute;top:0;height:100%;background:#002fa7;min-width:1px}
+.bar .critic,.bar .conductor{opacity:.55}
+article{border-top:1px solid #151519;margin:36px 0;scroll-margin-top:22px}
+article h2{margin-top:18px}
+article:target h2{color:#002fa7}
+details{border-top:1px solid #ddd;padding:10px 0}
+summary{cursor:pointer;color:#002fa7}
+.check{border-left:3px solid #002fa7;padding-left:12px}
+.text{white-space:pre-wrap;margin:16px 0;background:#f7f7f8;padding:18px}
+code{font:inherit;color:#002fa7}
+footer{border-top:1px solid;padding:22px 0}
+@media(max-width:650px){main{padding:12px 0}.row{grid-template-columns:1fr auto auto;font-size:14px;gap:6px 14px}.row .bar{grid-column:1/-1;grid-row:2;height:10px}.head span:nth-child(2){display:none}.stats{gap:6px}.stats>div{min-width:96px;font-size:21px}.links a{flex-basis:45%}h1{margin:22px 0 12px}}

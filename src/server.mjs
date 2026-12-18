@@ -1,3 +1,4 @@
+import {report as autonomyReport} from './autonomy/report.mjs';
 import {loadLibrary} from './hosted-standing.mjs';
 import {operations} from './primitives.mjs';
 import {executionLimits,executionLimitSettings} from './execution-limits.mjs';
@@ -73,7 +74,7 @@ export function readDesignerTitles(path) {
   return new Map([...titles].map(([id,entry])=>[id,entry.title]));
 }
 
-export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false, desktopAgentTools, relayToken, relayThread, relayMaintenance=false, designerSender, designerBridgePreview, factoryRegistry, factoryIdentity, factoryPublicBase, manageDag=false, limitSettings, refreshDesignerNames, subscribeDesignerNames, requireDesignerGrant=true, chatDuty, sessionManager, standingPacket, confirmOperator, pipeToken }={}) {
+export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACTORY_INSTANCE ?? null, candidateEnabled=false, automaticCandidate=false, readOnly=false, feedbackDemo=false, desktopAgentTools, relayToken, relayThread, relayMaintenance=false, designerSender, designerBridgePreview, factoryRegistry, factoryIdentity, factoryPublicBase, manageDag=false, limitSettings, refreshDesignerNames, subscribeDesignerNames, requireDesignerGrant=true, chatDuty, sessionManager, standingPacket, confirmOperator, pipeToken, autonomyDir }={}) {
   requireDesignerGrant=Boolean(chatDuty) || requireDesignerGrant;
   const pendingDuty=()=>chatDuty && !readOnly ? pollDesignerChatDuty(ctl,chatDuty,factoryPublicBase)?.proposal : undefined;
   let confirmingDuty=false;
@@ -370,6 +371,13 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       catch(error) {return json({error:error.message},400);}
     }
     if (req.method === 'GET') {
+      if (req.url==='/autonomy' && autonomyDir && !pipeToken) {
+        try {
+          const html=autonomyReport(autonomyDir,{portal:true});
+          res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+          return res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html);
+        } catch { return json({error:'自主运行记录无法读取'},404); }
+      }
       const replay=/^\/api\/browser-replay\/([a-f0-9-]{36})\/([a-f0-9-]{36})\/(receipt|frame|[a-z0-9-]{1,48}\.png)$/.exec(req.url);
       if(replay) {
         const [,id,evidenceId,name]=replay;
@@ -391,7 +399,7 @@ export function serveFactory(ctl, runners, { mediaRoot,instance=process.env.FACT
       if (asset) return res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' }).end(readFileSync(new URL('../web/' + asset[0], import.meta.url)));
       if (req.url==='/src/task-artifacts.mjs') return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'}).end(readFileSync(new URL('./task-artifacts.mjs',import.meta.url)));
       if (req.url === '/api/health') return json({status:'ok', pid:process.pid, port:req.socket.localPort, instance, candidateEnabled, automaticCandidate});
-      if (req.url === '/api/runtime') return json({delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits,...(sessionManager ? {hostedSessions:true,featureCandidates:candidateEnabled&&!factoryIdentity?.owner} : {})});
+      if (req.url === '/api/runtime') return json({...(autonomyDir && !pipeToken?{autonomy:true}:{}),delivery:candidateEnabled?'candidate':'report',candidateEnabled,automaticCandidate,handoffEnabled:false,readOnly,feedbackDemo,designerSender:Boolean(designerSender),automaticHandoff:requireDesignerGrant,designerBridgePreview,build:ctl.buildStatus?.(),dagEvents:Boolean(ctl.subscribeChanges),executionLimits:limitSettings?.effective ?? executionLimits,...(sessionManager ? {hostedSessions:true,featureCandidates:candidateEnabled&&!factoryIdentity?.owner} : {})});
       if (req.url === '/api/execution-limits' && limitSettings) return json({...limitSettings.describe(),editable:!readOnly,desktopAgentToolsEnabled:Boolean(desktopAgentTools)});
       if (req.url === '/api/run-events' && ctl.subscribeChanges) {
         const key=randomUUID();
@@ -868,7 +876,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const packetPath=process.env.FACTORY_STANDING_PACKET;
   const standingPacket=packetPath ? JSON.parse(readFileSync(packetPath,'utf8').replace(/^\uFEFF/,'')) : undefined;
   if(standingPacket?.library) standingPacket.library=loadLibrary(standingPacket.library);
-  const server = serveFactory(ctl, runners, {mediaRoot:db+'.media',sessionManager,standingPacket,relayMaintenance:process.env.FACTORY_DESIGNER_RELAY_MAINTENANCE==='1',relayToken:process.env.FACTORY_DESIGNER_RELAY_TOKEN,relayThread:notificationThread,desktopAgentTools,designerSender,factoryIdentity,factoryRegistry,factoryPublicBase:publicUrl?.href,manageDag:true,limitSettings:executionLimitSettings,refreshDesignerNames,subscribeDesignerNames,
+  const server = serveFactory(ctl, runners, {autonomyDir:process.env.FACTORY_AUTONOMY_DIR,mediaRoot:db+'.media',sessionManager,standingPacket,relayMaintenance:process.env.FACTORY_DESIGNER_RELAY_MAINTENANCE==='1',relayToken:process.env.FACTORY_DESIGNER_RELAY_TOKEN,relayThread:notificationThread,desktopAgentTools,designerSender,factoryIdentity,factoryRegistry,factoryPublicBase:publicUrl?.href,manageDag:true,limitSettings:executionLimitSettings,refreshDesignerNames,subscribeDesignerNames,
     pipeToken,chatDuty,requireDesignerGrant:true,
     candidateEnabled:Boolean(workspace),automaticCandidate:Boolean(candidateExecutor)});
   server.listen(pipe ? {path:factoryPipePath(pipe)} : {port,host:'127.0.0.1'}, () => {
