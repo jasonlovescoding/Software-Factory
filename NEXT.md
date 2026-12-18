@@ -2,9 +2,9 @@
 
 ## 自主工作台
 
-- `npm start` 启动本地工作台。`npm start -- init DIR MANIFEST` 创建并登记新运行。已存在的自主运行用 `npm start -- register DIR` 登记，只读查看。列表保存在 FACTORY_HOME 指向的目录，默认 .local/autonomy。
-- 确认项目和模型预算后可用 `npm start -- register DIR --codex` 允许从该工作台启动标准执行和暂停后续派发。重新只读登记即可撤回该入口的启动权。在途执行不会中断。需要额外依赖注入的项目仍由项目启动器派发，仅做只读登记。
-- 点击实例名称查看执行和评审证据。刷新报告获取最新状态。大运行可用 `npm start -- report DIR NEW_HTML --linked` 生成引用原图的本地报告。恢复和签署仍走命令行。原服务及历史运行继续用 `npm run legacy`，不自动改写历史。
+- `node scripts/factory.mjs` 启动本地工作台。`node scripts/factory.mjs init DIR MANIFEST` 创建并登记新运行。已存在的自主运行用 `node scripts/factory.mjs register DIR` 登记，只读查看。列表保存在 FACTORY_HOME 指向的目录，默认 .local/autonomy。
+- 确认项目和模型预算后可用 `node scripts/factory.mjs register DIR --codex` 允许从该工作台启动标准执行和暂停后续派发。重新只读登记即可撤回该入口的启动权。在途执行不会中断。需要额外依赖注入的项目仍由项目启动器派发，仅做只读登记。
+- 点击实例名称查看执行和评审证据。刷新报告获取最新状态。大运行可用 `node scripts/factory.mjs report DIR NEW_HTML --linked` 生成引用原图的本地报告。恢复和签署仍走命令行。原服务及历史运行继续用 `node src/server.mjs`，不自动改写历史。
 
 **先读 [设计](docs/autonomy.md)、[操作](docs/autonomy-operations.md)、[离线浏览器](docs/autonomy-browser.md)。** 本地分支 codex/factory-autonomy-1217 从 cc16187 创建。原工厂、历史试飞工作树和运行没有迁移。此文档本身不授予付费派工、重启、终验、合入或推送权限。
 
