@@ -5,7 +5,7 @@ export function request(state, node, attempt, browser) {
   const role = attempt.role;
   const task = node.spec;
   const planning = role==='planner'||role==='conductor';
-  const brief = planning ? config.tasks.map(({probe,...t})=>t) :
+  const brief = planning && config.decompose ? config.tasks.map(({id,criteria,deps,visual})=>({id,criteria,deps,visual})) : planning ? config.tasks.map(({probe,...t})=>t) :
     {outcome:task.title,goal:task.goal,criteria:task.criteria,visual:task.visual,
       writable:role==='actor'?task.allow:[],guidance:task.guidance};
   const common=[
@@ -14,6 +14,10 @@ export function request(state, node, attempt, browser) {
     '当前提交 '+attempt.base, JSON.stringify(brief,null,2),
     '可自行探索、写临时测试、构建与复验。临时文件一律放在 .factory/。请保留可重放的证据，区分事实、猜测和缺口。',
   ];
+  if (planning && config.decompose) {
+    common.push('上面是不可删验收项，不是预定任务。请自主拆合成可独立交付和评审的成果。每条 id 归入恰好一个任务的 covers。验收项 deps 必须由另一任务先完成，允许传递依赖。不可把依赖连接的两项放在同一任务。明确可并行的文件边界、共享接口、构建和验收办法。');
+    if (role==='conductor') return [...common,'核对并完善 Planner 拆分。只回 JSON，任务编号小写英文或连字符，deps 写任务编号，covers 写原始条款 id。格式 {"accepted":true,"report":"编排理由","tasks":[{"id":"example","title":"标题","goal":"可验收结果","guidance":"独立执行所需信息","deps":[],"covers":["条款id"]}]}。不可行则 accepted=false 并说明。',node.plan].join('\n');
+  }
   if (role==='planner') return [...common,'只读调查项目，输出简短 Markdown 实现计划。逐项给出各成果间真正需要的输入、整合风险和验收办法，把探索、测试、工具选择和内部步骤留给执行者。'].join('\n');
   if (role==='conductor') return [...common,'检查计划和项目，保持全部原始目标和必要依赖，可增加真实的成果依赖。不要臆造顺序。只回 JSON {"accepted":true,"report":"理由","tasks":[{"id":"原编号","deps":[],"guidance":"该成果的交接与注意事项"}]}。不可行则 accepted 为 false 并说明原因。',node.plan].join('\n');
   const attachments=node.deps.map(id=>{

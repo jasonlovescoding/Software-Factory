@@ -235,3 +235,26 @@ test('audit can never repair or overwrite corrupted documentation',async t=>{
   assert.equal(readFileSync(file,'utf8'),'wrong');
   assert.equal(inspect(dir).audit,undefined);
 });
+
+test('workspace lists a read-only run, requires explicit registration and same-origin intent to start',async t=>{
+  const {register,workspace}=await import('../src/autonomy/workspace.mjs');
+  const {dir,root,config}=fixture(t);
+  await initialize(dir,config);
+  let starts=0;
+  const server=workspace(root,{run:async()=>{starts++}});
+  await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
+  t.after(()=>server.close());
+  const origin='http://127.0.0.1:'+server.address().port;
+  const id=register(root,dir),path='/runs/'+id;
+  const post=(url,o=origin)=>fetch(origin+url,{method:'POST',headers:{Origin:o},redirect:'manual'}).then(r=>r.status);
+  assert.equal((await fetch(origin+path)).status,200);
+  assert.doesNotMatch(await (await fetch(origin)).text(),/<form/);
+  assert.equal(await post(path+'/start'),403);
+  register(root,dir,true);
+  const url=(await (await fetch(origin)).text()).match(/action="([^"]+)"/)[1];
+  assert.equal(await post(url,'https://example.com'),403);
+  assert.equal(await post(url),303);
+  register(root,dir);
+  assert.equal(await post(url),403);
+  assert.equal(starts,1);
+});

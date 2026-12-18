@@ -22,7 +22,7 @@ export function levels(tasks) {
 
 export function contract(input) {
   const config = structuredClone(input);
-  keys(config,['version','name','source','sha','design','roles','limits','browser','tasks','integration']);
+  keys(config,['version','name','source','sha','design','roles','limits','browser','tasks','integration','decompose']);
   requireValue(config.version===1 && text(config.name) && text(config.design), '请提供 version 1、名称和完整设计');
   requireValue(isAbsolute(config.source) && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(config.sha), '需要项目绝对路径和完整提交 SHA');
   const {limits, roles, browser} = config;
@@ -44,6 +44,8 @@ export function contract(input) {
     keys(browser,['chrome','playwright']);
     requireValue(isAbsolute(browser.chrome) && isAbsolute(browser.playwright), '浏览器和 Playwright 需要本机绝对路径');
   }
+  if (config.decompose!==undefined) requireValue(typeof config.decompose==='boolean' && (!config.decompose ||
+    (config.roles.planner && config.integration)), '自主拆分需要规划、编排和整合复验');
   const seen = new Set(['audit','integration','orchestrate']);
   requireValue(Array.isArray(config.tasks) && config.tasks.length,'至少需要一个独立成果');
   for (const t of config.tasks) {
@@ -90,7 +92,8 @@ export function reviewReply(reply,task,sha) {
   }
   return reply;
 }
-export function orchestration(reply,tasks) {
+export function orchestration(reply,tasks,decompose=false) {
+  if (decompose) return partition(reply,tasks);
   requireValue(text(reply.report) && reply.accepted===true && Array.isArray(reply.tasks) && reply.tasks.length===tasks.length,
     reply.report || '编排未获认可');
   const result = tasks.map(t=>{
@@ -102,4 +105,38 @@ export function orchestration(reply,tasks) {
   });
   levels(result);
   return result;
+}
+
+function partition(reply,inputs) {
+  requireValue(reply.accepted===true && text(reply.report) && Array.isArray(reply.tasks) && reply.tasks.length,reply.report||'编排未通过');
+  const owner=new Map(), ids=new Set(['integration','audit','orchestrate']);
+  const specs=reply.tasks.map(r=>{
+    keys(r,['id','title','goal','guidance','deps','covers']);
+    requireValue(text(r.id)&&/^[a-z][a-z0-9-]*$/.test(r.id)&&!ids.has(r.id)&&
+      text(r.title)&&text(r.goal)&&text(r.guidance)&&list(r.covers)&&Array.isArray(r.deps)&&
+      new Set(r.deps).size===r.deps.length,'任务格式、编号或依赖无效');
+    ids.add(r.id);
+    const items=r.covers.map(k=>{
+      const item=inputs.find(t=>t.id===k);
+      requireValue(item&&!owner.has(k),'重复或未知验收项 '+k);
+      owner.set(k,r.id);
+      return item;
+    });
+    const {id,title,goal,guidance,deps}=r;
+    const checks=items.flatMap(t=>t.probe?[t.probe]:[]);
+    return {id,title,goal,guidance,deps,criteria:items.flatMap(t=>t.criteria),
+      allow:[...new Set(items.flatMap(t=>t.allow))],visual:items.some(t=>t.visual),
+      ...(checks.length?{probe:checks.flatMap((p,i)=>p.map(step=>step[0]==='shot'?['shot','p'+i+'-'+step[1]]:step))}:{})};
+  });
+  const ancestors=new Map();
+  for (const id of levels(specs).flat()) {
+    const {deps}=specs.find(s=>s.id===id);
+    ancestors.set(id,new Set(deps.flatMap(d=>[d,...ancestors.get(d)])));
+  }
+  for (const item of inputs) {
+    requireValue(owner.has(item.id),'缺少验收项 '+item.id);
+    for (const d of item.deps) requireValue(ancestors.get(owner.get(item.id)).has(owner.get(d)),
+      '必需的独立上游未通过依赖连接 '+d+' → '+item.id);
+  }
+  return specs;
 }

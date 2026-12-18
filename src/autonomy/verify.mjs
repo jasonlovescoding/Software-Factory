@@ -134,7 +134,7 @@ async function replay(ctx,n,input,role) {
       role='conductor';
     } else if(role==='conductor') {
       const reply=parseReply(a.text);
-      const tasks=orchestration(reply,state.config.tasks);
+      const tasks=orchestration(reply,state.config.tasks,state.config.decompose);
       same(a.result.tasks,tasks,'编排结果');
       same(reply.report,n.report,'编排说明');
       same(a.result.report,n.report,'编排回执');

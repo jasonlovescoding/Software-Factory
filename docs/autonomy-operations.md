@@ -1,5 +1,11 @@
 # 从空目录到待终验
 
+## 自主工作台
+
+- `npm start` 启动本地工作台。`npm start -- init DIR MANIFEST` 创建并登记新运行。已存在的自主运行用 `npm start -- register DIR` 登记，只读查看。列表保存在 FACTORY_HOME 指向的目录，默认 .local/autonomy。
+- 确认项目和模型预算后可用 `npm start -- register DIR --codex` 允许从该工作台启动标准执行和暂停后续派发。重新只读登记即可撤回该入口的启动权。在途执行不会中断。需要额外依赖注入的项目仍由项目启动器派发，仅做只读登记。
+- 点击实例名称查看执行和评审证据。刷新报告获取最新状态。大运行可用 `npm start -- report DIR NEW_HTML --linked` 生成引用原图的本地报告。恢复和签署仍走命令行。原服务及历史运行继续用 `npm run legacy`，不自动改写历史。
+
 先读 [设计与实测](autonomy.md)。本页命令在软件工厂仓库根目录运行，使用 PowerShell。运行目录指向仓库外的全新路径。没有任何步骤要求启动正式服务。
 
 ## 01　本机准备

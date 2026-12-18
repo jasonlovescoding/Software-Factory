@@ -110,7 +110,7 @@ export async function execute({dir,state,node,attempt,save,invoke=runAgent,signa
     if (role==='planner') return {plan:result.text};
     if (role==='conductor') {
       const reply=parseReply(result.text);
-      return {report:reply.report,tasks:orchestration(reply,config.tasks)};
+      return {report:reply.report,tasks:orchestration(reply,config.tasks,config.decompose)};
     }
     if (role==='actor') {
       const draft=await freeze({repo,base:attempt.base,workspace,allow:node.spec.allow,message:node.id+' '+id});

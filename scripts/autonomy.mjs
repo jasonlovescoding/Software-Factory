@@ -1,5 +1,6 @@
+import {register} from '../src/autonomy/workspace.mjs';
 import {readFileSync, mkdirSync, writeFileSync} from 'node:fs';
-import {dirname,resolve,join} from 'node:path';
+import {dirname,resolve,join,relative,sep,isAbsolute} from 'node:path';
 import {verifyRun} from '../src/autonomy/verify.mjs';
 import {drive,initialize,audit} from '../src/autonomy/controller.mjs';
 import {report} from '../src/autonomy/report.mjs';
@@ -7,17 +8,29 @@ import {inspect,summary} from '../src/autonomy/store.mjs';
 import {materialize} from '../src/autonomy/snapshot.mjs';
 
 const [action,folder,...args]=process.argv.slice(2);
-const usage='node scripts/autonomy.mjs init DIR MANIFEST | run DIR --codex | pause DIR | recover DIR ATTEMPT NOTE --codex | verify DIR | report DIR NEW_HTML | status DIR | export DIR EMPTY_DIRECTORY | audit DIR SHA NOTE';
+const usage='node scripts/autonomy.mjs init DIR MANIFEST | register DIR [--codex] | run DIR --codex | pause DIR | recover DIR ATTEMPT NOTE --codex | verify DIR | report DIR NEW_HTML [--linked] | status DIR | export DIR EMPTY_DIRECTORY | audit DIR SHA NOTE';
 if(!folder) throw Error(usage);
 const dir=resolve(folder), pause=join(dir,'pause.request');
 async function main() {
   if(action==='init' && args.length===1) {
     const input=JSON.parse(readFileSync(args[0],'utf8').replace(/^\uFEFF/,''));
     mkdirSync(dirname(dir),{recursive:true});
-    return initialize(dir,input);
+    const state=await initialize(dir,input);
+    if(process.env.FACTORY_HOME) register(process.env.FACTORY_HOME,dir);
+    return state;
   }
-  if(action==='report' && args.length===1) {
-    writeFileSync(resolve(args[0]),report(dir),{flag:'wx'});
+  if(action==='register' && (!args.length || args.length===1 && args[0]==='--codex')) {
+    register(process.env.FACTORY_HOME??'.local/autonomy',dir,args.length===1);
+    return inspect(dir);
+  }
+  if(action==='report' && (args.length===1 || (args.length===2 && args[1]==='--linked'))) {
+    let imageRoot;
+    if(args[1]){
+      const path=relative(dirname(resolve(args[0])),dir);
+      if(isAbsolute(path)) throw Error('链接报告与运行目录须位于同一卷');
+      imageRoot='./'+(path?path.split(sep).map(encodeURIComponent).join('/'):'.');
+    }
+    writeFileSync(resolve(args[0]),report(dir,{imageRoot}),{flag:'wx'});
     return inspect(dir);
   }
   if(action==='verify') {console.log(JSON.stringify(await verifyRun(dir))); return inspect(dir);}

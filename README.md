@@ -1,8 +1,16 @@
 # Software Factory
 
-**[自主执行实验版 · 设计](docs/autonomy.md)** · [搭建与操作](docs/autonomy-operations.md) · [浏览器取证](docs/autonomy-browser.md) · [复验与交接](NEXT.md)
+**[自主执行 · 设计](docs/autonomy.md)** · [搭建与操作](docs/autonomy-operations.md) · [浏览器取证](docs/autonomy-browser.md) · [复验与交接](NEXT.md)
 
 用独立的 Codex 会话并行开发，按冻结提交独立评审，再对整合版本重跑检查。单独初始化和派工。现有服务不会自动迁移，配置 `FACTORY_AUTONOMY_DIR` 可在本机工作台打开该次运行的只读报告。
+
+## 默认启动
+
+在 Node.js 24 环境运行 `npm start`，打开 http://127.0.0.1:4191/ 。可用 FACTORY_PORT 改端口。运行目录与本机登记表分离，删除登记并不会删除证据。首次使用见[自主工作台](docs/autonomy-operations.md)。
+
+## 旧工作台
+
+需要原数据库、Designer 聊天、模型设置或代班时运行 `npm run legacy`。两套工作台分开启动，给它们分配不同的端口。下文介绍旧工作台。
 
 本机运行的多角色软件交付工作台。用版本文档定义目标，用任务依赖安排执行，用独立评审和证据决定是否放行。
 

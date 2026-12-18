@@ -3,8 +3,18 @@
 接手自主执行时先读 [NEXT.md](NEXT.md) 和 [操作手册](docs/autonomy-operations.md)。该路径只用独立目录和显式指定的 Git 提交。检查配置、角色路由、素材和预算后再实跑，禁止把本机原始执行档案加入源码仓库。
 
 - 读 [README.md](README.md) 了解换机启动、模型配置和现有执行范围。读 [design.md](design.md) 了解设计、状态与恢复。
-- 用 Node.js 24 运行 `node --test`。用 `node src/server.mjs` 启动本机 UI。固定响应不需要 API key，演练输入在 [examples/report-handoff.md](examples/report-handoff.md)。
+- 用 Node.js 24 运行 `node --test`。用 `npm start` 启动自主工作台。以下为旧工作台约定，可用 `npm run legacy` 启动。固定响应不需要 API key，演练输入在 [examples/report-handoff.md](examples/report-handoff.md)。
 - 工作流由产物推进。Controller 接收用户提交的设计版本，控制 Planner、DAG、Actor、Critic 和最终 Audit。主创决定目标和终验，也可在执行中给出反馈。在 [skills/](skills/) 查看角色交接约定。
-- 入口是 `src/server.mjs`，状态机和 SQLite 存储在 `src/controller.mjs`，模型适配器在 `src/runners.mjs`，操作台在 `web/`。涉及调度或凭据的改动要覆盖 `test/`。
+- 旧工作台入口是 `src/server.mjs`，状态机和 SQLite 存储在 `src/controller.mjs`，模型适配器在 `src/runners.mjs`，操作台在 `web/`。涉及调度或凭据的改动要覆盖 `test/`。
 - 项目数据、运行数据库和服务凭据留在本机。固定响应可以随时验证。使用真实模型前确认操作者选择的路由、输入证据范围和调用预算。
 - 报告和受控 Git 候选均已实现。检查实例是否配置候选执行、浏览器取证和本地合入。外部 CI 与部署不在默认交付范围内。
+
+## 工厂交付与代班
+
+- 接手先核对当前工作树、版本、服务、数据库和运行。不同分支的能力可能不同。重启前检查在途任务、恢复点和进程内凭据影响。项目场景与验收素材留在实例工单。
+- Designer 负责设计裁决与授权范围内的验收。Controller 派 Actor 执行和返工，候选绑定本次尝试与独立评审。故障时保留已验收基线、候选和回执，先区分执行环境、模型输出与任务拆分问题，再从断点恢复。
+- 状态由 Controller 依据计划、依赖和在途请求计算。覆盖 Planner 尚未出图、部分路径受阻、全部受阻、等 Audit 和 Audit 通过。待派工不能显示执行中。并发上限按当前占位计算，满额排队，结束释放，历史启动数只计用量。
+- 代班核对共享工作台、目标运行、绑定会话、授权期限与停止条件。检查最近一次实际巡检。阻塞登记、推送送达、接手和解除分别核证，送达须有目标会话回执。隔离演练和正式实例分开报告。
+- 工作台候选用同一运行复走待办、处理人和下一步、阻塞证据、对应 DAG 节点与上下游、版本文档、用量、刷新定位和返回。写入另在隔离环境验证。清理设置时一起检查重复限制和默认值的依据。
+
+以上为协作和验收要求。实际支持范围按当前检出与目标实例复验。good night 时按全局三级复盘更新本页，模块细节归入对应设计或复验文档。

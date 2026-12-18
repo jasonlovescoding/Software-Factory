@@ -16,21 +16,23 @@ function markdown(s) {
     return line.replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>').replace(/\x60([^\x60]+)\x60/g,'<code>$1</code>');
   }).join('\n');
 }
-function photo(dir,a,shot,folder='probe') {
+function photo(dir,a,shot,folder='probe',imageRoot) {
   if(!/^[a-f0-9-]+$/.test(a.id) || !/^(?:[\w-]+\/)?[\w-]+\.png$/i.test(shot.file)) return '';
   try {
+    if(imageRoot?.startsWith('/runs/')) return '<img loading="lazy" alt="'+esc(shot.file)+'" src="'+esc(imageRoot+'/attempts/'+a.id+'/'+folder+'/'+shot.file)+'">';
     const bytes=readFileSync(join(dir,'attempts',a.id,folder,shot.file));
     if(createHash('sha256').update(bytes).digest('hex')!==shot.sha256) throw Error();
+    if(imageRoot) return '<img loading="lazy" alt="'+esc(shot.file)+'" src="'+esc(imageRoot+'/attempts/'+a.id+'/'+folder+'/'+shot.file)+'">';
     return '<img loading="lazy" alt="'+esc(shot.file)+'" src="data:image/png;base64,'+bytes.toString('base64')+'">';
   } catch {return '<strong>原图不可用或摘要不符</strong>';}
 }
-function evidence(dir,a) {
+function evidence(dir,a,imageRoot) {
   const images=a.probe?.screenshots??[];
-  return images.map(s=>'<figure>'+photo(dir,a,s)+'<figcaption>'+esc(s.file)+' · '+
+  return images.map(s=>'<figure>'+photo(dir,a,s,'probe',imageRoot)+'<figcaption>'+esc(s.file)+' · '+
     (a.attachedImages?.some(i=>i.sha256===s.sha256)?'已作为评审输入':'已采集')+' · '+esc(s.sha256.slice(0,12))+'</figcaption></figure>').join('');
 }
 
-export function report(dir,{portal=false}={}) {
+export function report(dir,{portal=false,imageRoot}={}) {
   const state=inspect(dir), s=summary(state);
   const rows=state.nodes.flatMap(n=>n.attempts.map(a=>({n,a}))).sort((x,y)=>x.a.start.localeCompare(y.a.start));
   const attempts=allAttempts(state);
@@ -64,7 +66,7 @@ export function report(dir,{portal=false}={}) {
         ' · '+esc((a.draft??a.base??a.id).slice(0,12))+'</summary><small>'+esc(a.start)+' · '+esc(a.id)+'</small>'+
         (a.usage?'<p>输入 '+fmt(a.usage.input_tokens??0)+' · 其中缓存 '+fmt(a.usage.cached_input_tokens??0)+' · 输出 '+fmt(a.usage.output_tokens??0)+'</p>':'')+
         '<div class="text">'+markdown(a.error??a.result?.review?.summary??a.text)+'</div>'+
-        evidence(dir,a)+(a.previews??[]).flatMap(p=>p.screenshots.map(shot=>'<figure>'+photo(dir,a,shot,'preview')+'<figcaption>探索 · '+esc(shot.file)+'</figcaption></figure>')).join('')+
+        evidence(dir,a,imageRoot)+(a.previews??[]).flatMap(p=>p.screenshots.map(shot=>'<figure>'+photo(dir,a,shot,'preview',imageRoot)+'<figcaption>探索 · '+esc(shot.file)+'</figcaption></figure>')).join('')+
         '</details>').join('')+'</article>';
   }).join('');
   return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+
@@ -76,7 +78,7 @@ export function report(dir,{portal=false}={}) {
     '<section class="links">'+links.join('')+'<a href="#audit"><strong>Audit</strong><small>'+(s.sha?labels[s.status]:'等待交付')+'</small></a></section>'+
     (state.stop?'<p>'+esc(state.stop)+'</p>':'')+waiting+
     '<section id="audit">'+(s.sha?'<h2>'+(state.audit?'终验记录':'待终验成果')+'</h2><p>'+esc(state.audit?.note??'')+'<small>Git · '+s.sha+'</small></p>'+
-      (last?evidence(dir,last):''):'')+'</section>'+
+      (last?evidence(dir,last,imageRoot):''):'')+'</section>'+
     '<h2>会话时间轴</h2><div class="row head"><span>任务与角色</span><span>首次派工起算</span><span>耗时</span><span>Token</span></div>'+table+
     '<p><small>深蓝为执行，浅蓝为独立评审。输入已含缓存命中。执行跨度包含中途等待。</small></p>'+
     detail+'<footer>基线 '+esc(state.base)+'<br>运行 '+esc(state.id)+' · 更新于 '+esc(s.updated)+'</footer></main></body></html>';
